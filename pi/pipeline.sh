@@ -1,5 +1,10 @@
 #!/bin/bash
-# Wörterbuch-Pipeline — läuft KOMPLETT allein auf dem Pi (raspberry5-01).
+# Wörterbuch-Pipeline — Notfall-Monolith (nicht mehr der Standard-Orchestrierer).
+#
+# Seit Cutover orchestriert prozess.tassekaffee.com (systemd: prozess.service,
+# http://127.0.0.1:8811) Wörter und Bilder als getrennte Prozesse.
+# woerterbuch-pipeline.service ist disabled; dieses Skript nur manuell starten,
+# wenn der Prozessdienst ausfällt.
 #
 # Kein Laptop nötig: alle LLM-Aufrufe gehen über die ModelHub-Cloud
 # (Text: mistral-large-4/qwen3.8-max, Vision: qwen3.8-flash), die Bilder
