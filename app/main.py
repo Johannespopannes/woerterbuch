@@ -1965,6 +1965,10 @@ class SenseImageIn(BaseModel):
     assign: bool = True  # False = Zuordnung aufheben
 
 
+class SenseImageReuseIn(BaseModel):
+    source_sense_id: int | None = None
+
+
 class SenseReviewIn(BaseModel):
     valid: bool
     label: str = Field(default="", max_length=200)
@@ -2108,7 +2112,24 @@ def senses_image_queue(
             "  WHERE mi.meaning_id = m.id)"
             " ORDER BY m.id LIMIT ? OFFSET ?",
             (language.lower(), limit, offset)).fetchall()
-        return {"rows": [dict(r) for r in rows]}
+        out = []
+        for row in rows:
+            item = dict(row)
+            reuse_rows = conn.execute(
+                "SELECT DISTINCT mi.filename, ms.id AS source_sense_id"
+                " FROM meaning_images mi"
+                " JOIN meanings ms ON ms.id = mi.meaning_id"
+                " WHERE ms.lexeme_id = ? AND ms.id <> ?"
+                " ORDER BY ms.id, mi.id",
+                (row["entry_id"], row["sense_id"]),
+            ).fetchall()
+            item["reusable_images"] = [r["filename"] for r in reuse_rows]
+            item["reusable_from_sense_ids"] = sorted(
+                {r["source_sense_id"] for r in reuse_rows}
+            )
+            item["reusable_image_count"] = len(item["reusable_images"])
+            out.append(item)
+        return {"rows": out}
     finally:
         conn.close()
 
@@ -2187,6 +2208,73 @@ def sense_image_zuordnen(sense_id: int, body: SenseImageIn,
         conn.close()
 
 
+@app.post("/senses/{sense_id}/images/reuse", status_code=202)
+def sense_images_reuse(sense_id: int, body: SenseImageReuseIn | None = None,
+                       _=Depends(require_api_key)):
+    """Vorhandene Bedeutungsbilder eines Schwester-Sinns wiederverwenden."""
+    body = body or SenseImageReuseIn()
+    conn = get_conn()
+    try:
+        target = conn.execute(
+            "SELECT id, lexeme_id FROM meanings WHERE id = ?",
+            (sense_id,),
+        ).fetchone()
+        if not target:
+            raise HTTPException(404, f"Sinn {sense_id} nicht gefunden")
+        if body.source_sense_id is not None:
+            source = conn.execute(
+                "SELECT id FROM meanings WHERE id = ? AND lexeme_id = ?",
+                (body.source_sense_id, target["lexeme_id"]),
+            ).fetchone()
+            if not source:
+                raise HTTPException(
+                    404,
+                    f"Quell-Sinn {body.source_sense_id} gehört nicht zum selben Eintrag",
+                )
+            source_filter = " AND ms.id = ?"
+            params: list = [target["lexeme_id"], sense_id, body.source_sense_id]
+        else:
+            source_filter = ""
+            params = [target["lexeme_id"], sense_id]
+        reuse_rows = conn.execute(
+            "SELECT DISTINCT mi.filename, ms.id AS source_sense_id"
+            " FROM meaning_images mi"
+            " JOIN meanings ms ON ms.id = mi.meaning_id"
+            " WHERE ms.lexeme_id = ? AND ms.id <> ?"
+            + source_filter +
+            " ORDER BY ms.id, mi.id",
+            params,
+        ).fetchall()
+        if not reuse_rows:
+            raise HTTPException(404, "Keine wiederverwendbaren Bedeutungsbilder gefunden")
+        inserted = 0
+        reused_files: list[str] = []
+        source_ids = sorted({r["source_sense_id"] for r in reuse_rows})
+        for row in reuse_rows:
+            before = conn.execute(
+                "SELECT 1 FROM meaning_images WHERE meaning_id = ? AND filename = ?",
+                (sense_id, row["filename"]),
+            ).fetchone()
+            conn.execute(
+                "INSERT OR IGNORE INTO meaning_images (meaning_id, filename)"
+                " VALUES (?, ?)",
+                (sense_id, row["filename"]),
+            )
+            if not before:
+                inserted += 1
+                reused_files.append(row["filename"])
+        conn.commit()
+        return {
+            "ok": True,
+            "sense_id": sense_id,
+            "copied": inserted,
+            "images": reused_files,
+            "source_sense_ids": source_ids,
+        }
+    finally:
+        conn.close()
+
+
 @app.get("/senses/queue")
 def senses_queue(language: str = Query(min_length=2, max_length=8),
                  limit: int = Query(default=50, le=200)):
@@ -2258,6 +2346,83 @@ def senses_translate_queue(frm: str = Query(min_length=2, max_length=8,
             (to.lower(), to.lower(), frm.lower(), frm.lower(), limit)
         ).fetchall()
         return {"rows": [dict(r) for r in rows]}
+    finally:
+        conn.close()
+
+
+@app.get("/senses/translation-review-queue")
+def senses_translation_review_queue(
+    language: str = Query(min_length=2, max_length=8),
+    limit: int = Query(default=50, le=200),
+):
+    """Provisorische Zielbedeutungen mit eingehenden Übersetzungen priorisieren."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT tm.id AS sense_id, tm.lexeme_id AS entry_id, tm.label,"
+            " tm.word_class, tm.status, tm.source,"
+            " COALESCE((SELECT w.word FROM readings r"
+            "           JOIN word_forms w ON w.id = r.form_id"
+            "           WHERE r.lexeme_id = tl.id ORDER BY r.id LIMIT 1),"
+            "          tl.lemma) AS word,"
+            " COALESCE((SELECT w.language FROM readings r"
+            "           JOIN word_forms w ON w.id = r.form_id"
+            "           WHERE r.lexeme_id = tl.id ORDER BY r.id LIMIT 1),"
+            "          tl.language) AS language,"
+            " COALESCE((SELECT td.text FROM meaning_definitions td"
+            "           WHERE td.meaning_id = tm.id AND td.lang = ? LIMIT 1),"
+            "          '') AS definition,"
+            " COUNT(DISTINCT t.from_meaning_id) AS incoming_translation_count,"
+            " SUM(CASE WHEN sm.status = 'reviewed' THEN 1 ELSE 0 END)"
+            "   AS reviewed_source_count"
+            " FROM meanings tm"
+            " JOIN lexemes tl ON tl.id = tm.lexeme_id"
+            " JOIN meaning_translations t ON t.to_meaning_id = tm.id"
+            " JOIN meanings sm ON sm.id = t.from_meaning_id"
+            " WHERE tm.status = 'provisional'"
+            " AND EXISTS (SELECT 1 FROM readings tr"
+            "   JOIN word_forms tw ON tw.id = tr.form_id"
+            "   WHERE tr.lexeme_id = tl.id AND tw.language = ?)"
+            " GROUP BY tm.id, tm.lexeme_id, tm.label, tm.word_class,"
+            " tm.status, tm.source, tl.id, tl.lemma, tl.language"
+            " ORDER BY CASE WHEN tm.source = 'translation-carrier' THEN 0 ELSE 1 END,"
+            " reviewed_source_count DESC, incoming_translation_count DESC,"
+            " tm.id LIMIT ?",
+            (language.lower(), language.lower(), limit),
+        ).fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            item["source_hints"] = [
+                {
+                    "sense_id": r["sense_id"],
+                    "entry_id": r["entry_id"],
+                    "word": r["word"],
+                    "language": r["language"],
+                    "label": r["label"],
+                    "status": r["status"],
+                }
+                for r in conn.execute(
+                    "SELECT sm.id AS sense_id, sl.id AS entry_id,"
+                    " COALESCE((SELECT w.word FROM readings r"
+                    "           JOIN word_forms w ON w.id = r.form_id"
+                    "           WHERE r.lexeme_id = sl.id"
+                    "           ORDER BY r.id LIMIT 1), sl.lemma) AS word,"
+                    " COALESCE((SELECT w.language FROM readings r"
+                    "           JOIN word_forms w ON w.id = r.form_id"
+                    "           WHERE r.lexeme_id = sl.id"
+                    "           ORDER BY r.id LIMIT 1), sl.language) AS language,"
+                    " sm.label, sm.status"
+                    " FROM meaning_translations t"
+                    " JOIN meanings sm ON sm.id = t.from_meaning_id"
+                    " JOIN lexemes sl ON sl.id = sm.lexeme_id"
+                    " WHERE t.to_meaning_id = ?"
+                    " ORDER BY sm.status DESC, sm.id LIMIT 5",
+                    (row["sense_id"],),
+                ).fetchall()
+            ]
+            out.append(item)
+        return {"rows": out}
     finally:
         conn.close()
 

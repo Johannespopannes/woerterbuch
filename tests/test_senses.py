@@ -207,6 +207,27 @@ def test_translation_carrier_bleibt_in_translate_queue_sichtbar():
     assert row["provisional_target_count"] == 1
 
 
+def test_translation_review_queue_priorisiert_provisorische_ziele():
+    quelle = _eintrag("ReviewQuelle", "de", "x")
+    sid = _sinn(quelle, "Sinn")
+    client.put(f"/senses/{sid}/definitions",
+               json={"lang": "de", "text": "Beschreibung"}, headers=KEY)
+    ziel = _eintrag("ReviewTarget", "en", "x")
+    r = client.post(f"/senses/{sid}/translations",
+                    json={"entry_id": ziel, "source": "test"}, headers=KEY)
+    assert r.status_code == 201, r.text
+    rows = client.get(
+        "/senses/translation-review-queue",
+        params={"language": "en", "limit": 50},
+    ).json()["rows"]
+    row = next(r for r in rows if r["entry_id"] == ziel)
+    assert row["status"] == "provisional"
+    assert row["source"] == "translation-carrier"
+    assert row["incoming_translation_count"] == 1
+    assert row["source_hints"][0]["word"] == "ReviewQuelle"
+    assert row["source_hints"][0]["language"] == "de"
+
+
 def test_translation_anzeige_nutzt_lesart_statt_id_gleichheit():
     r = client.post(
         "/word-forms/batch",
@@ -422,3 +443,69 @@ def test_bildqueue_arbeitet_auf_geprueften_bedeutungen():
     row = next(x for x in rows if x["sense_id"] == sid)
     assert row["entry_id"] == eid
     assert row["label"] == "Gegenstand"
+
+
+def test_bildqueue_zeigt_wiederverwendbare_bedeutungsbilder():
+    import base64
+    from app.main import IMAGES_DIR
+    eid = _eintrag("ReuseBild", "de", "mehrdeutig")
+    s1 = _sinn(eid, "konkreter Sinn")
+    s2 = _sinn(eid, "naher Sinn")
+    png = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+           "AAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+    fn = "reusebild.png"
+    r = client.post(f"/entries/{eid}/image",
+                    json={"filename": fn, "data_b64": png}, headers=KEY)
+    assert r.status_code == 200, r.text
+    try:
+        for sid, text in ((s1, "sichtbarer Gegenstand"),
+                          (s2, "zweiter sichtbarer Gegenstand")):
+            client.put(
+                f"/senses/{sid}/definitions",
+                json={"lang": "de", "text": text}, headers=KEY)
+            client.patch(
+                f"/senses/{sid}/review",
+                json={"valid": True, "label": "Gegenstand",
+                      "word_class": "Substantiv", "description": text},
+                headers=KEY)
+        r = client.post(f"/senses/{s1}/images",
+                        json={"filename": fn}, headers=KEY)
+        assert r.status_code == 200, r.text
+        rows = client.get(
+            "/senses/image-queue", params={"language": "de", "limit": 200}
+        ).json()["rows"]
+        row = next(x for x in rows if x["sense_id"] == s2)
+        assert row["reusable_image_count"] == 1
+        assert row["reusable_images"] == [fn]
+        assert row["reusable_from_sense_ids"] == [s1]
+    finally:
+        (IMAGES_DIR / fn).unlink(missing_ok=True)
+
+
+def test_bedeutungsbilder_koennen_aus_schwestersinn_wiederverwendet_werden():
+    import base64
+    from app.main import IMAGES_DIR
+    eid = _eintrag("ReuseCopy", "de", "mehrdeutig")
+    s1 = _sinn(eid, "Quelle")
+    s2 = _sinn(eid, "Ziel")
+    png = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+           "AAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+    fn = "reusecopy.png"
+    r = client.post(f"/entries/{eid}/image",
+                    json={"filename": fn, "data_b64": png}, headers=KEY)
+    assert r.status_code == 200, r.text
+    try:
+        r = client.post(f"/senses/{s1}/images",
+                        json={"filename": fn}, headers=KEY)
+        assert r.status_code == 200, r.text
+        r = client.post(
+            f"/senses/{s2}/images/reuse",
+            json={"source_sense_id": s1},
+            headers=KEY,
+        )
+        assert r.status_code == 202, r.text
+        assert r.json()["copied"] == 1
+        senses = client.get(f"/entries/{eid}/senses").json()["senses"]
+        assert next(x for x in senses if x["id"] == s2)["images"] == [fn]
+    finally:
+        (IMAGES_DIR / fn).unlink(missing_ok=True)
