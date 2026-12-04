@@ -1,7 +1,10 @@
-# -*- coding: utf-8 -*-
-"""Konsistenz des LLM-Modellkatalogs (llm_models.json) + Router-Import."""
+"""Der alte lokale Router bleibt nur als stillgelegter Kompatibilitätspfad."""
+from __future__ import annotations
+
 import json
 from pathlib import Path
+
+import llm_router as router
 
 BASE = Path(__file__).resolve().parent.parent
 
@@ -20,21 +23,22 @@ def test_katalog_ids_und_ports_eindeutig():
     assert len(ports) == len(set(ports)), "doppelte Ports"
 
 
-def test_autostart_modelle_im_katalog():
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        "llm_router", BASE / "llm_router.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)  # noqa: S102 — eigener Code
-    for mid in mod.CONFIG.get("autostart", []):
-        assert mid in mod.MODELS, f"autostart '{mid}' fehlt im Katalog"
+def test_router_ist_stillgelegt():
+    assert "stillgelegt" in router.DEPRECATION_MESSAGE
 
 
-def test_ram_waechter_rechnet():
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        "llm_router", BASE / "llm_router.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)  # noqa: S102 — eigener Code
-    bedarf = mod.modell_groesse_bytes(mod.MODELS["jais-3-ar"]) * 1.15 + 8e9
-    assert bedarf < 35e9, "Jais-Bedarf über Reserve-Grenze — RAM-Regel prüfen"
+def test_router_main_beendet_mit_hinweis(capsys):
+    try:
+        router.main()
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("router.main() muss mit SystemExit abbrechen")
+    captured = capsys.readouterr()
+    assert "ModelHub" in captured.err
+
+
+def test_freier_ram_bytes_liefert_int():
+    frei = router.freier_ram_bytes()
+    assert isinstance(frei, int)
+    assert frei >= 0

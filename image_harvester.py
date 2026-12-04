@@ -14,7 +14,6 @@ zwei Prozesse gleichzeitig die GPU voll auslasten.
 
 Beispiel:
     python image_harvester.py --language de --limit 50
-    python image_harvester.py --direct --language de   (Queue umgehen)
 """
 import argparse
 import base64
@@ -312,8 +311,8 @@ def _gpuq_wait(job_id: str, timeout_s: int = 2700) -> bool:
 
 
 def render_queued(concept: str, out_path: Path, size: int, steps: int,
-                  seed: int, direct: bool = False) -> bool:
-    """Rendern über die gemeinsame GPU-Queue (Standard) oder direkt.
+                  seed: int) -> bool:
+    """Rendern über die gemeinsame GPU-Queue.
 
     Der Job läuft als 'image_harvester.py --render-one ...' im Worker-
     Prozess und schreibt dieselbe Cache-Datei; wir warten auf done und
@@ -322,12 +321,12 @@ def render_queued(concept: str, out_path: Path, size: int, steps: int,
     if out_path.is_file() and out_path.stat().st_size > 1000:
         return True  # Cache-Treffer
     # Cloud-Modus: Bilder ueber das ModelHub-Gateway (Flux-Lane auf
-    # Schleppi). Mit WB_RENDER_QUEUE=1 wird jedes Bild als Job in die
-    # icons-GPU-Queue eingereiht (Serialisierung + RAM-Guard); sonst
-    # direkt rendern.
+    # Schleppi). Jedes Bild MUSS ueber die icons-GPU-Queue eingereiht
+    # werden, damit Serialisierung und RAM-Guard nicht umgangen werden.
     if os.environ.get("WB_RENDER_CLOUD") == "1":
         if os.environ.get("WB_RENDER_QUEUE") != "1":
-            return render_cloud(concept, out_path, size, steps, seed)
+            print("  Queue-Pflicht: WB_RENDER_QUEUE=1 fehlt", file=sys.stderr)
+            return False
         job_env = [
             "WB_RENDER_CLOUD=1",
             f"WB_CLOUD_IMAGE_MODEL={CLOUD_IMAGE_MODEL}",
@@ -340,7 +339,9 @@ def render_queued(concept: str, out_path: Path, size: int, steps: int,
                str(steps), str(seed)]
         job_id = _gpuq_submit(cmd, os.environ.get("WB_QUEUE_PRIO", "medium"))
         if not job_id:
-            return render_cloud(concept, out_path, size, steps, seed)
+            print("  Queue-Einreihung fehlgeschlagen; kein Direkt-Fallback",
+                  file=sys.stderr)
+            return False
         # Stau-Abbau übers Wochenende: ein Bild darf bis zu 3 h in der
         # Queue warten, bevor es verfällt (dann Direkt-Cloud-Fallback im
         # nächsten Zyklus statt sofort).
@@ -356,8 +357,8 @@ def render_queued(concept: str, out_path: Path, size: int, steps: int,
     # würde sich gegenseitig aushungern (Deadlock bis Timeout).
     if os.environ.get("GPUQ_MANAGED") == "1":
         return render(concept, out_path, size, steps, seed)
-    if direct:
-        return render(concept, out_path, size, steps, seed)
+    print("  Rendern ausserhalb der Queue ist deaktiviert", file=sys.stderr)
+    return False
 
 
 GEMMA_URL = os.environ.get("GEMMA_URL", "http://127.0.0.1:8082/v1")
@@ -462,12 +463,17 @@ def main() -> None:
                     help="Kandidaten pro Wort; Gemma-Vision wählt den besten "
                          "(1 = ein Rendervorgang ohne Auswahl)")
     ap.add_argument("--direct", action="store_true",
-                    help="GPU-Queue umgehen und direkt gegen den sd-server "
-                         "rendern (nötig, wenn der Queue-Worker ausfällt)")
+                    help=argparse.SUPPRESS)
     ap.add_argument("--render-one", nargs=5,
                     metavar=("CONCEPT", "OUT", "SIZE", "STEPS", "SEED"),
                     help=argparse.SUPPRESS)  # intern: wird als Queue-Job aufgerufen
     args = ap.parse_args()
+
+    if args.direct:
+        raise SystemExit(
+            "--direct ist deaktiviert: Bildproduktion muss ueber die "
+            "vorgesehene GPU-Queue laufen."
+        )
 
     # Queue-Worker-Modus: genau ein Rendervorgang, Ergebnis = Exit-Code.
     # Cloud-Modus rendert uebers Gateway (Job kommt mit WB_RENDER_CLOUD=1
@@ -539,7 +545,7 @@ def main() -> None:
                     seed = (e["sense_id"]
                             + args.seed_offset * 1_000_003) % 2**31
                     ok = render_queued(concept, out, args.size, args.steps,
-                                       seed, direct=args.direct)
+                                       seed)
                 else:
                     # Best-of-k: k Seeds rendern, Gemma-Vision wählt den Sieger
                     cand_files = []
@@ -551,8 +557,7 @@ def main() -> None:
                                 + ci * 104_729) % 2**31
                         if (cand.is_file() and cand.stat().st_size > 1000) or \
                                 render_queued(concept, cand, args.size,
-                                              args.steps, seed,
-                                              direct=args.direct):
+                                              args.steps, seed):
                             cand_files.append(cand)
                     cand_paths = dedupe_candidates(cand_files)
                     if not cand_paths:

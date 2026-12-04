@@ -9,12 +9,27 @@ Aufrufe:
   python llm_models.py --fetch llm-jp-4.1-33b
 """
 import argparse
+import ctypes
 import json
 import sys
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 CONFIG_PATH = BASE / "llm_models.json"
+
+
+class _MEMSTAT(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
 
 
 def katalog() -> dict:
@@ -33,11 +48,20 @@ def vorhanden(m: dict) -> bool:
     return bool(gguf) and all(Path(p).exists() for p in gguf)
 
 
+def freier_ram_bytes() -> int:
+    if not hasattr(ctypes, "windll"):
+        return 0
+    st = _MEMSTAT()
+    st.dwLength = ctypes.sizeof(_MEMSTAT)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+        return 0
+    return int(st.ullAvailPhys)
+
+
 def cmd_list(konf: dict) -> None:
     frei = None
     try:
-        import llm_router
-        frei = llm_router.freier_ram_bytes() / 1e9
+        frei = freier_ram_bytes() / 1e9
     except Exception:
         pass
     print(f"{'id':22} {'RAM-GB':>7} {'lokal':>6} {'keep':>5}  Sprachen")

@@ -20,6 +20,11 @@ $StuckConnMinutes = 25
 # Während Modell-Start keine Restarts
 $LoadingGraceMinutes = 20
 
+Write-Warning ('proxy_watchdog.ps1 ist stillgelegt. Lokale Lane-/Proxy-' +
+    'Verwaltung gehört nicht mehr in dieses Repo; Inferenz läuft über ' +
+    'ModelHub, Orchestrierung über prozess.tassekaffee.com.')
+exit 0
+
 function Write-WdLog([string]$msg) {
     $line = "$(Get-Date -Format s) $msg"
     Add-Content -Path $Log -Value $line -Encoding UTF8

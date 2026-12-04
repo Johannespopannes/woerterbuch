@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""LLM-Modellrouter: verwaltet die lokalen llama-server als Katalog.
+"""Stillgelegter LLM-Modellrouter.
+
+Lokale Modell-/Lane-Verwaltung gehoert nicht mehr in dieses Repository.
+Produktiv laufen Inferenzaufrufe ueber ModelHub und Orchestrierung ueber
+`prozess.tassekaffee.com`.
 
 Haerte-Regeln (nach den Abstuerzen 22.11.):
   * maximal EIN grosses LLM gleichzeitig resident (Load-on-Demand,
@@ -41,6 +45,11 @@ BASE = Path(__file__).resolve().parent
 CONFIG_PATH = BASE / "llm_models.json"
 
 app = FastAPI(title="Wörterbuch-LLM-Router")
+DEPRECATION_MESSAGE = (
+    "llm_router.py ist stillgelegt. Lokale Modell-/Lane-Verwaltung wird "
+    "nicht mehr aus dem Wörterbuch-Repo betrieben; nutze ModelHub und "
+    "prozess.tassekaffee.com."
+)
 
 # ---------- Konfiguration ----------
 CONFIG: dict = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -322,22 +331,12 @@ async def idle_watcher() -> None:
 
 @app.on_event("startup")
 async def _startup() -> None:
-    # Bereits laufende Server unter Router-Kontrolle nehmen (z. B. Jais,
-    # den daemon-start.py frueher direkt gestartet hat)
-    for mid, model in MODELS.items():
-        if server_laeuft(model):
-            log(f"'{mid}' laeuft bereits auf Port {model['port']} "
-                f"(extern gestartet, uebernommen)")
-            state.setdefault("extern", set()).add(mid)
-            state["last_used"] = time.time()
-    asyncio.create_task(idle_watcher())
-    log(f"Router bereit, Katalog: {len(MODELS)} Modelle, "
-        f"freier RAM {freier_ram_bytes()/1e9:.1f} GB")
+    raise RuntimeError(DEPRECATION_MESSAGE)
 
 
 def main() -> None:
-    uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get(
-        "ROUTER_PORT", 8090)), log_level="warning")
+    print(DEPRECATION_MESSAGE, file=sys.stderr)
+    raise SystemExit(2)
 
 
 if __name__ == "__main__":
