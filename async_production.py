@@ -1022,8 +1022,14 @@ def autonomy_loop(
     n = 0
     while True:
         n += 1
-        report = autonomy_tick(language, **tick_kw)
-        print(json.dumps({"round": n, **report}, ensure_ascii=False), flush=True)
+        try:
+            report = autonomy_tick(language, **tick_kw)
+            print(json.dumps({"round": n, **report}, ensure_ascii=False), flush=True)
+        except Exception as e:
+            # Transiente API-/Netzfehler (z. B. Dienstneustart) nicht den Loop beenden.
+            print(json.dumps({
+                "round": n, "error": str(e)[:500], "retry_in_s": sleep_s,
+            }, ensure_ascii=False), flush=True)
         if rounds and n >= rounds:
             break
         time.sleep(sleep_s)
