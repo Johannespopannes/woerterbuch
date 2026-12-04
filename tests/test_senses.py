@@ -367,6 +367,74 @@ def test_etym_queue_nur_unbelegte():
     assert all(r["sense_id"] != sid for r in rows)
 
 
+def test_etym_conflict_queue_zeigt_konkurrierende_claims():
+    eid = _eintrag("etymkonflikt", "de", "mehrdeutig")
+    sid = _sinn(eid, "Sinn mit Konflikt")
+    for claim, url in (
+        ("aus dem Lateinischen", "https://example.org/latin"),
+        ("aus dem Französischen", "https://example.org/french"),
+    ):
+        r = client.post(
+            f"/senses/{sid}/links",
+            json={"kind": "etymologie", "url": url, "claim": claim,
+                  "source": "test"},
+            headers=KEY,
+        )
+        assert r.status_code == 200, r.text
+    rows = client.get(
+        "/senses/etym-conflict-queue", params={"language": "de", "limit": 50}
+    ).json()["rows"]
+    row = next(r for r in rows if r["sense_id"] == sid)
+    assert row["etymology_claim_count"] == 2
+    assert row["evidence_signals"]["etymology_conflict"] is True
+    assert {c["claim"] for c in row["claims"]} == {
+        "aus dem Lateinischen", "aus dem Französischen"
+    }
+
+
+def test_evidence_queue_zeigt_schwaechere_sinne():
+    stark = _eintrag("Starkwort", "de", "x")
+    schwach = _eintrag("Schwachwort", "de", "x")
+    sid_stark = _sinn(stark, "gut belegt")
+    sid_schwach = _sinn(schwach, "kaum belegt")
+    client.put(f"/senses/{sid_stark}/definitions",
+               json={"lang": "de", "text": "stark"}, headers=KEY)
+    client.post(
+        f"/entries/{stark}/source-links",
+        json={"kind": "wiktionary", "url": "https://example.org/stark"},
+        headers=KEY,
+    )
+    client.post(
+        f"/entries/{stark}/examples",
+        json={"text": "Ein stark belegtes Beispiel.", "source": "test"},
+        headers=KEY,
+    )
+    client.post(
+        f"/senses/{sid_stark}/examples/reuse-entry",
+        headers=KEY,
+    )
+    client.post(
+        f"/senses/{sid_stark}/links",
+        json={"kind": "dwds", "url": "https://example.org/beleg",
+              "claim": "belegt", "source": "test"},
+        headers=KEY,
+    )
+    client.post(
+        f"/senses/{sid_stark}/links",
+        json={"kind": "etymologie", "url": "https://example.org/etym",
+              "claim": "starke Herkunft", "source": "test"},
+        headers=KEY,
+    )
+    rows = client.get(
+        "/senses/evidence-queue", params={"language": "de", "limit": 200}
+    ).json()["rows"]
+    ids = {r["sense_id"] for r in rows}
+    assert sid_schwach in ids
+    assert sid_stark not in ids
+    row = next(r for r in rows if r["sense_id"] == sid_schwach)
+    assert row["evidence_signals"]["band"] in ("weak", "partial")
+
+
 def test_sinn_bilder_zuordnen():
     """Bilder sind eintragsweit, können aber einem Sinn zugeordnet werden."""
     import base64

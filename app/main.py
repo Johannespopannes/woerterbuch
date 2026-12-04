@@ -2065,6 +2065,7 @@ def _senses_fuer_eintrag(conn, entry_id: int) -> list[dict]:
             " ORDER BY language, word, sm.id",
             (sid, sid, sid),
         ).fetchall()
+        evidence_signals = _sense_evidence_signals(conn, sid, entry_id)
         out.append({
             "id": sid, "label": s["label"],
             "word_class": s["word_class"],
@@ -2077,8 +2078,77 @@ def _senses_fuer_eintrag(conn, entry_id: int) -> list[dict]:
             "examples": examples,
             "links": [dict(l) for l in links],
             "images": [i["filename"] for i in imgs],
+            "evidence_signals": evidence_signals,
         })
     return out
+
+
+def _sense_evidence_signals(conn, sense_id: int, entry_id: int) -> dict:
+    row = conn.execute(
+        "SELECT confidence, sprache_unsicher FROM lexemes WHERE id = ?",
+        (entry_id,),
+    ).fetchone()
+    lex_conf = row["confidence"] if row else None
+    sprache_unsicher = int(row["sprache_unsicher"] or 0) if row else 0
+    counts = {
+        "meaning_link_count": conn.execute(
+            "SELECT COUNT(*) AS n FROM meaning_links WHERE meaning_id = ?",
+            (sense_id,),
+        ).fetchone()["n"],
+        "example_count": conn.execute(
+            "SELECT COUNT(*) AS n FROM meaning_examples WHERE meaning_id = ?",
+            (sense_id,),
+        ).fetchone()["n"],
+        "image_count": conn.execute(
+            "SELECT COUNT(*) AS n FROM meaning_images WHERE meaning_id = ?",
+            (sense_id,),
+        ).fetchone()["n"],
+        "translation_count": conn.execute(
+            "SELECT COUNT(*) AS n FROM meaning_translations WHERE from_meaning_id = ?",
+            (sense_id,),
+        ).fetchone()["n"],
+        "synonym_count": conn.execute(
+            "SELECT COUNT(*) AS n FROM meaning_synonyms"
+            " WHERE a_meaning_id = ? OR b_meaning_id = ?",
+            (sense_id, sense_id),
+        ).fetchone()["n"],
+        "etymology_claim_count": conn.execute(
+            "SELECT COUNT(*) AS n FROM meaning_links"
+            " WHERE meaning_id = ? AND kind = 'etymologie'",
+            (sense_id,),
+        ).fetchone()["n"],
+        "entry_source_link_count": conn.execute(
+            "SELECT COUNT(*) AS n FROM source_links WHERE lexeme_id = ?",
+            (entry_id,),
+        ).fetchone()["n"],
+        "lexeme_example_count": conn.execute(
+            "SELECT COUNT(*) AS n FROM lexeme_examples WHERE lexeme_id = ?",
+            (entry_id,),
+        ).fetchone()["n"],
+    }
+    score = 0
+    score += min(counts["meaning_link_count"], 2)
+    score += min(counts["example_count"], 2)
+    score += 1 if counts["image_count"] else 0
+    score += 1 if counts["translation_count"] else 0
+    score += 1 if counts["synonym_count"] else 0
+    score += 1 if counts["entry_source_link_count"] else 0
+    score += 1 if counts["etymology_claim_count"] else 0
+    score += 1 if lex_conf is not None and lex_conf >= 0.8 else 0
+    if sprache_unsicher:
+        score -= 1
+    if score >= 5 and not sprache_unsicher:
+        band = "strong"
+    elif score >= 3:
+        band = "partial"
+    else:
+        band = "weak"
+    counts["lexeme_confidence"] = lex_conf
+    counts["sprache_unsicher"] = sprache_unsicher
+    counts["score"] = score
+    counts["band"] = band
+    counts["etymology_conflict"] = counts["etymology_claim_count"] > 1
+    return counts
 
 
 @app.post("/entries/{entry_id}/senses", status_code=201)
@@ -2748,6 +2818,110 @@ def senses_etym_queue(language: str = Query(min_length=2, max_length=8),
             ]
             out.append(item)
         return {"rows": out}
+    finally:
+        conn.close()
+
+
+@app.get("/senses/etym-conflict-queue")
+def senses_etym_conflict_queue(
+    language: str = Query(min_length=2, max_length=8),
+    limit: int = Query(default=50, le=200),
+):
+    """Bedeutungen mit konkurrierenden Herkunftsclaims sichtbar machen."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT m.id AS sense_id, m.lexeme_id AS entry_id, m.label,"
+            " d.text, w.word, w.language,"
+            " COUNT(*) AS etymology_claim_count"
+            " FROM meanings m"
+            " JOIN lexemes l ON l.id = m.lexeme_id"
+            " JOIN readings rw ON rw.id = (SELECT r0.id FROM readings r0"
+            "   WHERE r0.lexeme_id = l.id ORDER BY r0.id LIMIT 1)"
+            " JOIN word_forms w ON w.id = rw.form_id"
+            " LEFT JOIN meaning_definitions d ON d.meaning_id = m.id"
+            "  AND d.lang = w.language"
+            " JOIN meaning_links ml ON ml.meaning_id = m.id"
+            "  AND ml.kind = 'etymologie'"
+            " WHERE w.language = ?"
+            " GROUP BY m.id, m.lexeme_id, m.label, d.text, w.word, w.language"
+            " HAVING COUNT(*) > 1"
+            " ORDER BY etymology_claim_count DESC, m.id LIMIT ?",
+            (language.lower(), limit),
+        ).fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            item["claims"] = [
+                dict(r) for r in conn.execute(
+                    "SELECT url, claim, source FROM meaning_links"
+                    " WHERE meaning_id = ? AND kind = 'etymologie'"
+                    " ORDER BY claim, url",
+                    (row["sense_id"],),
+                ).fetchall()
+            ]
+            item["entry_source_links"] = [
+                dict(r) for r in conn.execute(
+                    "SELECT kind, url FROM source_links"
+                    " WHERE lexeme_id = ? ORDER BY kind, url",
+                    (row["entry_id"],),
+                ).fetchall()
+            ]
+            item["evidence_signals"] = _sense_evidence_signals(
+                conn, row["sense_id"], row["entry_id"]
+            )
+            out.append(item)
+        return {"rows": out}
+    finally:
+        conn.close()
+
+
+@app.get("/senses/evidence-queue")
+def senses_evidence_queue(
+    language: str = Query(min_length=2, max_length=8),
+    limit: int = Query(default=100, le=500),
+):
+    """Schwächer belegte Bedeutungen priorisiert zur Nachprüfung listen."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT m.id AS sense_id, m.lexeme_id AS entry_id, m.label,"
+            " m.status, d.text, w.word, w.language"
+            " FROM meanings m"
+            " JOIN lexemes l ON l.id = m.lexeme_id"
+            " JOIN readings rw ON rw.id = (SELECT r0.id FROM readings r0"
+            "   WHERE r0.lexeme_id = l.id ORDER BY r0.id LIMIT 1)"
+            " JOIN word_forms w ON w.id = rw.form_id"
+            " LEFT JOIN meaning_definitions d ON d.meaning_id = m.id"
+            "  AND d.lang = w.language"
+            " WHERE w.language = ? AND m.status <> 'rejected'"
+            " ORDER BY m.id LIMIT ?",
+            (language.lower(), limit),
+        ).fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            item["evidence_signals"] = _sense_evidence_signals(
+                conn, row["sense_id"], row["entry_id"]
+            )
+            if item["evidence_signals"]["band"] == "strong":
+                continue
+            item["entry_source_links"] = [
+                dict(r) for r in conn.execute(
+                    "SELECT kind, url FROM source_links"
+                    " WHERE lexeme_id = ? ORDER BY kind",
+                    (row["entry_id"],),
+                ).fetchall()
+            ]
+            out.append(item)
+        out.sort(
+            key=lambda x: (
+                0 if x["evidence_signals"]["band"] == "weak" else 1,
+                x["evidence_signals"]["score"],
+                x["sense_id"],
+            )
+        )
+        return {"rows": out[:limit]}
     finally:
         conn.close()
 
