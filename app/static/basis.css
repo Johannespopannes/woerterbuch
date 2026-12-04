@@ -73,6 +73,18 @@ footer a:hover { text-decoration: underline; }
 
 /* Sinn-Ebene: getrennte Bedeutungen auf der Wortseite */
 .sinn { margin: .6rem 0 .9rem; }
-.sinn h3 { font-size: 1.02rem; margin: .2rem 0; font-weight: 600; }
+.sinn h3, .sinn .sinnlabel { font-size: 1.02rem; margin: .2rem 0; font-weight: 600; }
 .sinn .def { margin: .15rem 0 .3rem; }
-.sinn .evi { margin-top: .2rem; }
+.sinn .evi { margin-top: .2rem; list-style: none; padding: 0; }
+.sinn .evi a { color: var(--accent); text-decoration: none; }
+.sinn .evi a:hover { text-decoration: underline; }
+.sinn-bilder { display: flex; flex-wrap: wrap; gap: .45rem; margin: .55rem 0 .2rem; }
+.sinn-bilder img {
+  width: 88px; height: 88px; object-fit: cover;
+  border-radius: 10px; border: 1px solid var(--line); background: var(--card);
+}
+.uebersetzungen a { margin: .15rem .25rem .15rem 0; }
+.statusbadge {
+  font-size: .75rem; border: 1px solid var(--muted); color: var(--muted);
+  border-radius: 999px; padding: .1rem .55rem;
+}

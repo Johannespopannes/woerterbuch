@@ -229,4 +229,237 @@
     if (!r.ok) return null;
     return r.json();
   };
+
+  // ---------- Text / Bedeutungen / Medien / Übersetzungen ----------
+  const STOP = new Set(('der die das den dem des ein eine und oder aber mit von zu '
+    + 'in im an auf aus bei nach über als auch nicht ich du er sie es wir ihr man '
+    + 'sich so wie wenn dann noch schon zum zur vom').split(' '));
+
+  WB.stripWortart = function (t) {
+    const m = String(t).match(/^\s*[\p{L}][\p{L}\s,()]{0,30}?:\s+(.*)$/us);
+    return m ? m[1] : t;
+  };
+
+  WB.linkifyInto = function (el, text, lang) {
+    el.innerHTML = '';
+    for (const tok of String(text).split(/(\s+)/)) {
+      const clean = tok.replace(/[^\p{L}\p{N}-]/gu, '');
+      if (clean.length >= 3 && !STOP.has(clean.toLowerCase())) {
+        const a = document.createElement('a');
+        a.className = 'wref';
+        a.textContent = tok;
+        a.href = '/worteintrag?' + new URLSearchParams({ word: clean, lang: lang });
+        el.appendChild(a);
+      } else {
+        el.appendChild(document.createTextNode(tok));
+      }
+    }
+  };
+
+  // Mehrsprachige Texte mit Sprach-Chips. codes: {lang: text};
+  // quelle: {lang: herkunft}; pageLang: aktive Seitensprache.
+  WB.sprachUmschalter = function (box, codes, quelle, pageLang) {
+    box.innerHTML = '';
+    const keys = Object.keys(codes || {});
+    if (!keys.length) return;
+    const pEl = document.createElement('p');
+    pEl.className = 'def';
+    const chips = document.createElement('div');
+    chips.className = 'schriften';
+    let aktuell = codes[pageLang] !== undefined ? pageLang
+      : (codes.de !== undefined ? 'de' : keys[0]);
+    const quellTitel = (c) => {
+      const s = (quelle && quelle[c]) || '';
+      if (s.startsWith('translate:'))
+        return 'Übersetzung aus ' + (WB.sprachName(s.slice(10)) || s.slice(10));
+      return {
+        legacy: 'Bestandsdefinition', harvester: 'Modell (de)',
+        'define-own': 'Modell (Eintragssprache)',
+        'legacy-checked': 'Geprüfter Bestand',
+        model: 'Modell', harvest: 'Ernte',
+        'translation-carrier': 'Platzhalter (vorläufig)',
+      }[s] || (s || '');
+    };
+    const render = () => {
+      WB.linkifyInto(pEl, WB.stripWortart(codes[aktuell]), pageLang || aktuell);
+      for (const c of chips.children)
+        c.classList.toggle('aktiv', c.dataset.l === aktuell);
+    };
+    if (keys.length > 1) {
+      for (const c of keys) {
+        const a = document.createElement('a');
+        a.textContent = WB.sprachName(c) || c;
+        a.dataset.l = c;
+        a.href = '#';
+        const t = quellTitel(c);
+        if (t) a.title = t;
+        a.addEventListener('click', (ev) => {
+          ev.preventDefault(); aktuell = c; render();
+        });
+        chips.appendChild(a);
+      }
+    }
+    box.appendChild(pEl);
+    if (chips.children.length) box.appendChild(chips);
+    render();
+  };
+
+  // Bedeutungsbilder (Medien einer Sinn-Ebene).
+  WB.renderSinnMedien = function (images, opts) {
+    opts = opts || {};
+    const list = images || [];
+    if (!list.length) return null;
+    const ib = document.createElement('div');
+    ib.className = 'sinn-bilder';
+    for (const fn of list) {
+      const img = document.createElement('img');
+      img.src = '/bilder/' + fn;
+      img.alt = opts.alt || 'Bild zur Bedeutung';
+      img.title = fn;
+      img.loading = 'lazy';
+      if (opts.onClick) img.addEventListener('click', () => opts.onClick(fn, img));
+      ib.appendChild(img);
+    }
+    return ib;
+  };
+
+  // Übersetzungschips einer Bedeutung.
+  WB.renderUebersetzungen = function (translations) {
+    const list = translations || [];
+    if (!list.length) return null;
+    const tdiv = document.createElement('div');
+    tdiv.className = 'schriften uebersetzungen';
+    for (const t of list) {
+      const a = document.createElement('a');
+      a.textContent = (t.approx ? '≈ ' : '') + t.word + ' ' +
+        String(t.language || '').toUpperCase();
+      a.href = '/worteintrag?' + new URLSearchParams({
+        word: t.word, lang: t.language,
+      });
+      if (t.approx)
+        a.title = 'Ungefähre Entsprechung, keine 1:1-Übersetzung';
+      else if (t.source && String(t.source).startsWith('verify:'))
+        a.title = 'Gegengeprüfte Übersetzung';
+      else if (t.source)
+        a.title = 'Modell-Vorschlag, noch nicht gegengeprüft';
+      tdiv.appendChild(a);
+    }
+    return tdiv;
+  };
+
+  // Beleg-/Herkunftslinks einer Bedeutung.
+  WB.renderSinnLinks = function (links) {
+    const list = links || [];
+    if (!list.length) return null;
+    const ul = document.createElement('ul');
+    ul.className = 'evi';
+    const namen = {
+      wiktionary: 'Wiktionary', wikipedia: 'Wikipedia',
+      dwds: 'DWDS', wortbildung: 'Wortbildung', etymologie: 'Herkunft',
+    };
+    for (const l of list) {
+      const li = document.createElement('li');
+      const a = document.createElement('a');
+      a.href = l.url;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.textContent = namen[l.kind] || l.kind;
+      if (l.source && String(l.source).startsWith('vermutung:')) {
+        a.textContent = '⚠ ' + a.textContent;
+        a.title = 'Vermutung (unbelegt): ' + (l.claim || '');
+      } else if (l.claim) {
+        a.title = 'Belegt: ' + l.claim;
+      }
+      li.appendChild(a);
+      ul.appendChild(li);
+    }
+    return ul;
+  };
+
+  // Eine Bedeutung (Sinn) aus dem Bundle.
+  // opts: { pageLang, fokusLabel }
+  WB.renderSinn = function (s, opts) {
+    opts = opts || {};
+    const d = document.createElement('div');
+    d.className = 'sinn';
+    if (opts.fokusLabel && s.label === opts.fokusLabel) {
+      d.style.cssText = 'outline:2px solid var(--accent);'
+        + 'outline-offset:4px;border-radius:4px';
+    }
+    const h3 = document.createElement('h3');
+    h3.className = 'sinnlabel';
+    h3.textContent = s.label + (s.word_class ? ' · ' + s.word_class : '');
+    d.appendChild(h3);
+    const sd = {};
+    for (const [lc, t] of Object.entries(s.definitions || {}))
+      if (String(t || '').trim()) sd[lc] = t;
+    if (Object.keys(sd).length) {
+      const db = document.createElement('div');
+      WB.sprachUmschalter(db, sd, s.def_sources || {}, opts.pageLang);
+      d.appendChild(db);
+    }
+    if (s.status === 'provisional') {
+      const b = document.createElement('span');
+      b.className = 'statusbadge';
+      b.textContent = 'vorläufig';
+      d.appendChild(b);
+    }
+    const medien = WB.renderSinnMedien(s.images, {
+      alt: 'Bild zur Bedeutung „' + (s.label || '') + '“',
+    });
+    if (medien) d.appendChild(medien);
+    const ueb = WB.renderUebersetzungen(s.translations);
+    if (ueb) d.appendChild(ueb);
+    const links = WB.renderSinnLinks(s.links);
+    if (links) d.appendChild(links);
+    return d;
+  };
+
+  // Bedeutungsblock einer Lesart.
+  // opts: { pageLang, fokusLabel, title, id }
+  WB.renderBedeutungen = function (sinne, opts) {
+    opts = opts || {};
+    const list = sinne || [];
+    if (!list.length) return null;
+    const card = document.createElement('div');
+    if (opts.id) card.id = opts.id;
+    const h = document.createElement('h2');
+    h.className = 'sec';
+    h.textContent = opts.title || 'Bedeutungen';
+    card.appendChild(h);
+    const box = document.createElement('div');
+    for (const s of list) box.appendChild(WB.renderSinn(s, opts));
+    card.appendChild(box);
+    return card;
+  };
+
+  // Lesart-Galerie (Hauptbild + Thumbs). opts: { main, gallery, alt, onVote? }
+  WB.renderLexMedien = function (images, opts) {
+    opts = opts || {};
+    const main = (images && images.main) || null;
+    if (!main) return null;
+    const bildbox = document.createElement('div');
+    bildbox.className = 'bildbox';
+    const hb = document.createElement('img');
+    hb.className = 'wbild';
+    hb.alt = opts.alt || 'Bild zur Lesart';
+    hb.src = '/bilder/' + main;
+    bildbox.appendChild(hb);
+    const g = document.createElement('div');
+    g.className = 'galerie';
+    for (const fn of (images.gallery || [])) {
+      const img = document.createElement('img');
+      img.src = '/bilder/' + fn;
+      img.title = fn + ' — antippen zum Vergrößern';
+      img.loading = 'lazy';
+      img.addEventListener('click', () => { hb.src = img.src; });
+      g.appendChild(img);
+    }
+    if (g.children.length) bildbox.appendChild(g);
+    if (typeof opts.onBuildVote === 'function') {
+      const voteEl = opts.onBuildVote(main);
+      if (voteEl) bildbox.appendChild(voteEl);
+    }
+    return bildbox;
+  };
 })();

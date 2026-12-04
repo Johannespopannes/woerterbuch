@@ -59,18 +59,24 @@ Dauerbetrieb ohne blockierende Skript-Jobs:
 
 | Befehl | Wirkung |
 |---|---|
-| `dispatch-recheck` | Recheck-Queue → `modelhub_infer`-Jobs (prozess), ohne Warten |
-| `collect` | fertige Jobs abholen, `formen/batch` + `/recheck` anwenden |
-| `tick` / `loop` | collect → modellfreies `example_reuse` → erneut dispatch |
+| `dispatch-recheck` | Recheck-Queue → `modelhub_infer` |
+| `dispatch-review` | Sense-/Translation-Review-Queue → Infer |
+| `dispatch-translate` | Translate-Queue → Infer; 409 → Folgejob `sense_map` |
+| `dispatch-all` | freie Inflight-Slots über Queues füllen |
+| `collect` | fertige Jobs anwenden (+ Folgeuntersuchungen) |
+| `tick` / `loop` | collect → `example_reuse` + `evidence` → `dispatch-all` |
 | `pi/wb_autonomy.sh` | systemd-fähiger Dauerloop (`pi/wb-autonomy.service`) |
 
-Inferenz-Ledger: Tabelle `infer_tasks`. Parallelität: mehrere Infer-Jobs
-in flight + lokale Passes dazwischen.
+Inferenz-Ledger: Tabelle `infer_tasks`. Kinds u. a. `recheck_batch`,
+`sense_review`, `translate_batch`, `sense_map`, `link_conflict`.
+Env `WB_TRANSLATE_PAIRS` (Default `de:en`).
 
 **Anforderung Prozess-Verantwortlicher (optional, nicht blockierend):**
 HTTP-Callback-URL nach Job-Ende an Wörterbuch (`POST /internal/…`) würde
 Polling verkürzen; Client pollt heute `GET /v1/jobs/{id}`. Adapter
-`modelhub_infer` reicht für den aktuellen Pfad.
+`modelhub_infer` reicht für den aktuellen Pfad. Etymologie bleibt vorerst
+beim Wiki-Fetch-Skript (`sense_etym.py`), weil der Belegtext vor dem Infer
+geholt werden muss.
 
 ### Client-Anbindung (Wörterbuch → prozess)
 

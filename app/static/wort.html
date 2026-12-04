@@ -255,75 +255,10 @@ function anhoerenUrl(entryId, pronunciationId) {
   return '/anhoeren?' + q;
 }
 
-const STOP = new Set(('der die das den dem des ein eine und oder aber mit von zu in im an auf aus bei nach über als auch nicht ich du er sie es wir ihr man sich so wie wenn dann noch schon zum zur vom').split(' '));
-
-function linkify(el, text) {
-  el.innerHTML = '';
-  for (const tok of String(text).split(/(\s+)/)) {
-    const clean = tok.replace(/[^\p{L}\p{N}-]/gu, '');
-    if (clean.length >= 3 && !STOP.has(clean.toLowerCase())) {
-      const a = document.createElement('a');
-      a.className = 'wref';
-      a.textContent = tok;
-      a.href = '/worteintrag?' + new URLSearchParams({ word: clean, lang });
-      el.appendChild(a);
-    } else {
-      el.appendChild(document.createTextNode(tok));
-    }
-  }
-}
-
 function show(el, on) { el.style.display = on ? '' : 'none'; }
-
-// Wortart-Präfix («Substantiv, m: …») aus Definitionstexten entfernen
-function stripWortart(t) {
-  const m = String(t).match(/^\s*[\p{L}][\p{L}\s,()]{0,30}?:\s+(.*)$/us);
-  return m ? m[1] : t;
-}
-
-// Mehrsprachige Texte (Definitionen/Beschreibungen) mit Chips umschalten.
-// codes: {lang: text}; quelle: {lang: herkunftstext} für Tooltips.
-// Nur bei echter Auswahl (> 1 Sprache) werden Chips gezeichnet.
+function linkify(el, text) { WB.linkifyInto(el, text, lang); }
 function sprachUmschalter(box, codes, quelle) {
-  box.innerHTML = '';
-  const pEl = document.createElement('p');
-  pEl.className = 'def';
-  const chips = document.createElement('div');
-  chips.className = 'schriften';
-  let aktuell = codes[lang] !== undefined ? lang
-    : (codes.de !== undefined ? 'de' : Object.keys(codes)[0]);
-  const render = () => {
-    linkify(pEl, stripWortart(codes[aktuell]));
-    for (const c of chips.children)
-      c.classList.toggle('aktiv', c.dataset.l === aktuell);
-  };
-  const quellTitel = c => {
-    const s = (quelle && quelle[c]) || '';
-    if (s.startsWith('translate:'))
-      return 'Übersetzung aus ' + (WB.sprachName(s.slice(10)) || s.slice(10));
-    return { legacy: 'Bestandsdefinition', harvester: 'Modell (de)',
-             'define-own': 'Modell (Eintragssprache)',
-             'legacy-checked': 'Geprüfter Bestand',
-             'model': 'Modell', 'harvest': 'Ernte',
-             'translation-carrier': 'Platzhalter (vorläufig)' }[s] || (s || '');
-  };
-  if (Object.keys(codes).length > 1) {
-    for (const c of Object.keys(codes)) {
-      const a = document.createElement('a');
-      a.textContent = WB.sprachName(c) || c;
-      a.dataset.l = c;
-      a.href = '#';
-      const t = quellTitel(c);
-      if (t) a.title = t;
-      a.addEventListener('click', ev2 => {
-        ev2.preventDefault(); aktuell = c; render();
-      });
-      chips.appendChild(a);
-    }
-  }
-  box.appendChild(pEl);
-  if (chips.children.length) box.appendChild(chips);
-  render();
+  WB.sprachUmschalter(box, codes, quelle, lang);
 }
 
 // ---------- Klingonische Affix-Tabellen (boQwI') — einmal laden, cachen
@@ -406,163 +341,65 @@ function renderLexem(lex, index, anzahl) {
   const spalte = document.createElement('div');
 
   if (zeigeLexemBild) {
-    const bildbox = document.createElement('div');
-    bildbox.className = 'bildbox';
-    const hb = document.createElement('img');
-    hb.className = 'wbild';
-    hb.alt = 'Bild zur Lesart';
-    hb.src = '/bilder/' + lex.images.main;
-    bildbox.appendChild(hb);
-    const g = document.createElement('div');
-    g.className = 'galerie';
-    for (const fn of lex.images.gallery) {
-      const img = document.createElement('img');
-      img.src = '/bilder/' + fn;
-      img.title = fn + ' — antippen zum Vergrößern';
-      img.loading = 'lazy';
-      img.addEventListener('click', () => { hb.src = img.src; });
-      g.appendChild(img);
-    }
-    if (g.children.length) bildbox.appendChild(g);
-
-    // Bildbewertung direkt an der Bildkarte — eine Frage, ein Ort
-    const bv = document.createElement('div');
-    bv.className = 'bildvote';
-    const fr = document.createElement('span');
-    fr.className = 'frage-klein';
-    fr.textContent = BILD_FRAGE.frage;
-    const btns = document.createElement('span');
-    btns.className = 'bvbtns';
-    const stand = document.createElement('span');
-    stand.className = 'meta';
-    const bja = document.createElement('button');
-    bja.className = 'bv-ja';
-    bja.textContent = BILD_FRAGE.ja;
-    const bnein = document.createElement('button');
-    bnein.className = 'bv-nein';
-    bnein.textContent = BILD_FRAGE.nein;
-    const iv = (lex.ratings && lex.ratings.image) || { ja: 0, nein: 0 };
-    let voted = false;
-    const bildStand = (xJa, xNein) => {
-      stand.textContent = `${iv.ja + (xJa || 0)}× ja · ${iv.nein + (xNein || 0)}× nein`;
-    };
-    bildStand();
-    const bvVote = async (understood) => {
-      if (voted) return;
-      voted = true;
-      bja.disabled = true; bnein.disabled = true;
-      const r = await WB.bildVote({ entryId: lex.id, understood,
-                                    session: 'wortseite' });
-      if (r.ok) bildStand(understood ? 1 : 0, understood ? 0 : 1);
-      else { voted = false; bja.disabled = false; bnein.disabled = false; }
-    };
-    bja.addEventListener('click', () => bvVote(true));
-    bnein.addEventListener('click', () => bvVote(false));
-    btns.append(bja, bnein, stand);
-    bv.append(fr, btns);
-    bildbox.appendChild(bv);
-    inhalt.appendChild(bildbox);
+    const bildbox = WB.renderLexMedien(lex.images, {
+      alt: 'Bild zur Lesart',
+      onBuildVote: () => {
+        const bv = document.createElement('div');
+        bv.className = 'bildvote';
+        const fr = document.createElement('span');
+        fr.className = 'frage-klein';
+        fr.textContent = BILD_FRAGE.frage;
+        const btns = document.createElement('span');
+        btns.className = 'bvbtns';
+        const stand = document.createElement('span');
+        stand.className = 'meta';
+        const bja = document.createElement('button');
+        bja.className = 'bv-ja';
+        bja.textContent = BILD_FRAGE.ja;
+        const bnein = document.createElement('button');
+        bnein.className = 'bv-nein';
+        bnein.textContent = BILD_FRAGE.nein;
+        const iv = (lex.ratings && lex.ratings.image) || { ja: 0, nein: 0 };
+        let voted = false;
+        const bildStand = (xJa, xNein) => {
+          stand.textContent = `${iv.ja + (xJa || 0)}× ja · ${iv.nein + (xNein || 0)}× nein`;
+        };
+        bildStand();
+        const bvVote = async (understood) => {
+          if (voted) return;
+          voted = true;
+          bja.disabled = true; bnein.disabled = true;
+          const r = await WB.bildVote({ entryId: lex.id, understood,
+                                        session: 'wortseite' });
+          if (r.ok) bildStand(understood ? 1 : 0, understood ? 0 : 1);
+          else { voted = false; bja.disabled = false; bnein.disabled = false; }
+        };
+        bja.addEventListener('click', () => bvVote(true));
+        bnein.addEventListener('click', () => bvVote(false));
+        btns.append(bja, bnein, stand);
+        bv.append(fr, btns);
+        return bv;
+      },
+    });
+    if (bildbox) inhalt.appendChild(bildbox);
   }
 
-  // --- Bedeutungen: jede mit eigenen Beschreibungen, Bildern,
-  //     Übersetzungen und Belegen
+  // --- Bedeutungen: gemeinsame WB-Komponenten (Text, Medien, Übersetzungen)
   if (sinne.length) {
-    const card = document.createElement('div');
-    card.id = 'sinncard-' + lex.id;
-    const h = document.createElement('h2');
-    h.className = 'sec';
-    h.textContent = anzahl > 1 ? 'Bedeutungen dieser Lesart' : 'Bedeutungen';
-    card.appendChild(h);
-    const box = document.createElement('div');
     const fokus = p.get('f');
-    for (const s of sinne) {
-      const d = document.createElement('div');
-      d.className = 'sinn';
-      if (fokus && s.label === fokus) {
-        d.style.cssText = 'outline:2px solid var(--accent);'
-          + 'outline-offset:4px;border-radius:4px';
-        setTimeout(() => d.scrollIntoView({ behavior: 'smooth',
-                                            block: 'center' }), 150);
-      }
-      const h3 = document.createElement('h3');
-      h3.className = 'sinnlabel';
-      h3.textContent = s.label + (s.word_class ? ' · ' + s.word_class : '');
-      d.appendChild(h3);
-      // Beschreibungen pro Bedeutung (leere Texte fallen weg)
-      const sd = {};
-      for (const [lc, t] of Object.entries(s.definitions || {}))
-        if (String(t || '').trim()) sd[lc] = t;
-      if (Object.keys(sd).length) {
-        const db = document.createElement('div');
-        sprachUmschalter(db, sd, s.def_sources || {});
-        d.appendChild(db);
-      }
-      if (s.status === 'provisional') {
-        const b = document.createElement('span');
-        b.className = 'statusbadge';
-        b.textContent = 'vorläufig';
-        d.appendChild(b);
-      }
-      // dem Sinn zugeordnete Bilder direkt bei der Bedeutung
-      if (s.images && s.images.length) {
-        const ib = document.createElement('div');
-        ib.className = 'sinn-bilder';
-        for (const fn of s.images) {
-          const img = document.createElement('img');
-          img.src = '/bilder/' + fn;
-          img.alt = 'Bild zur Bedeutung „' + s.label + '“';
-          img.title = fn;
-          img.loading = 'lazy';
-          ib.appendChild(img);
-        }
-        d.appendChild(ib);
-      }
-      if (s.translations && s.translations.length) {
-        const tdiv = document.createElement('div');
-        tdiv.className = 'schriften';
-        for (const t of s.translations) {
-          const a = document.createElement('a');
-          a.textContent = (t.approx ? '≈ ' : '') + t.word + ' ' +
-                          t.language.toUpperCase();
-          a.href = '/worteintrag?' + new URLSearchParams(
-            { word: t.word, lang: t.language });
-          if (t.approx)
-            a.title = 'Ungefähre Entsprechung, keine 1:1-Übersetzung';
-          else if (t.source && t.source.startsWith('verify:'))
-            a.title = 'Gegengeprüfte Übersetzung';
-          else if (t.source)
-            a.title = 'Modell-Vorschlag, noch nicht gegengeprüft';
-          tdiv.appendChild(a);
-        }
-        d.appendChild(tdiv);
-      }
-      if (s.links && s.links.length) {
-        const ul = document.createElement('ul');
-        ul.className = 'evi';
-        const namen = { wiktionary: 'Wiktionary', wikipedia: 'Wikipedia',
-                        dwds: 'DWDS', wortbildung: 'Wortbildung' };
-        for (const l of s.links) {
-          const li = document.createElement('li');
-          const a = document.createElement('a');
-          a.href = l.url;
-          a.target = '_blank';
-          a.rel = 'noopener';
-          a.textContent = namen[l.kind] || l.kind;
-          if (l.source && l.source.startsWith('vermutung:')) {
-            a.textContent = '⚠ ' + a.textContent;
-            a.title = 'Vermutung (unbelegt): ' + (l.claim || '');
-          } else if (l.claim) {
-            a.title = 'Belegt: ' + l.claim;
-          }
-          li.appendChild(a);
-          ul.appendChild(li);
-        }
-        d.appendChild(ul);
-      }
-      box.appendChild(d);
+    const card = WB.renderBedeutungen(sinne, {
+      id: 'sinncard-' + lex.id,
+      pageLang: lang,
+      fokusLabel: fokus || null,
+      title: anzahl > 1 ? 'Bedeutungen dieser Lesart' : 'Bedeutungen',
+    });
+    if (fokus) {
+      setTimeout(() => {
+        const el = card && card.querySelector('.sinn[style]');
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 150);
     }
-    card.appendChild(box);
-    spalte.appendChild(card);
+    if (card) spalte.appendChild(card);
   }
 
   // --- Wortebenen-Bestand (noch keiner Bedeutung zugeordnet): gedämpft.
@@ -613,19 +450,12 @@ function renderLexem(lex, index, anzahl) {
       u.appendChild(ul);
     }
     if (hatUnzugeordneteBilder) {
-      const ib = document.createElement('div');
-      ib.className = 'sinn-bilder';
       const dateien = [lex.images.main, ...lex.images.gallery]
         .filter((fn, i, alle) => fn && alle.indexOf(fn) === i);
-      for (const fn of dateien) {
-        const img = document.createElement('img');
-        img.src = '/bilder/' + fn;
-        img.alt = 'Noch keiner Bedeutung zugeordnetes Bestandsbild';
-        img.title = fn + ' — noch keiner Bedeutung zugeordnet';
-        img.loading = 'lazy';
-        ib.appendChild(img);
-      }
-      u.appendChild(ib);
+      const ib = WB.renderSinnMedien(dateien, {
+        alt: 'Noch keiner Bedeutung zugeordnetes Bestandsbild',
+      });
+      if (ib) u.appendChild(ib);
     }
     spalte.appendChild(u);
   }

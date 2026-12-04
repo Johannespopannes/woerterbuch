@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import urllib.error
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 os.environ["RATE_WRITE_PER_MIN"] = "10000"
 os.environ["RATE_WRITE_KEYED_PER_MIN"] = "10000"
 os.environ["API_KEY"] = "test-async"
+os.environ["DICT_API_KEY"] = "test-async"
 
 import app.db as db
 
@@ -71,7 +73,6 @@ def test_dispatch_recheck_reicht_modelhub_infer_ohne_warten():
 
 
 def test_collect_wendet_completed_job_an():
-    # frische Task anlegen
     tid = ap.create_task(
         "recheck_batch",
         "de",
@@ -110,12 +111,99 @@ def test_collect_wendet_completed_job_an():
     assert any(int(t["id"]) == tid for t in done_tasks)
 
 
+def test_apply_sense_review_result_patched():
+    patches = []
+
+    def fake_patch(path, body):
+        patches.append((path, body))
+        return {"ok": True}
+
+    chunk = [
+        {"sense_id": 9, "label": "alt", "word_class": "Adj", "text": "x"},
+    ]
+    raw = json.dumps({
+        "1": {"valid": True, "label": "neu", "wortart": "Adjektiv",
+              "beschreibung": "besser"},
+    })
+    with patch.object(ap, "api_patch", side_effect=fake_patch):
+        stats = ap.apply_sense_review_result(chunk, raw)
+    assert stats["reviewed"] == 1
+    assert patches[0][0] == "/senses/9/review"
+    assert patches[0][1]["label"] == "neu"
+
+
+def test_apply_translate_queues_sense_map_on_409():
+    posts = []
+    gets = {
+        "/lookup?word=bank&language=en": {"id": 55, "word": "bank"},
+        "/entries/55/senses": {
+            "senses": [
+                {"id": 1, "label": "finance", "definitions": {}},
+                {"id": 2, "label": "bench", "definitions": {}},
+            ],
+        },
+    }
+
+    def fake_get(path):
+        for k, v in gets.items():
+            if path.startswith(k.split("?")[0]) or path == k:
+                # rough match
+                if "lookup" in path:
+                    return gets["/lookup?word=bank&language=en"]
+                if "/senses" in path and path.startswith("/entries/"):
+                    return gets["/entries/55/senses"]
+        return {}
+
+    def fake_post(path, body):
+        if path.endswith("/translations") and "target_sense_id" not in body:
+            raise urllib.error.HTTPError(path, 409, "conflict", hdrs=None, fp=None)
+        posts.append((path, body))
+        return {"ok": True}
+
+    submitted = []
+
+    def fake_submit(body, *, job_type, timeout_s=180):
+        submitted.append(job_type)
+        return {"id": f"j_map_{len(submitted)}"}
+
+    chunk = [{"sense_id": 3, "word": "Bank", "label": "Geld", "text": "Institut"}]
+    raw = json.dumps({"1": [{"wort": "bank", "ungefaehr": False}]})
+    with patch.object(ap, "api_get", side_effect=fake_get):
+        with patch.object(ap, "api_post", side_effect=fake_post):
+            with patch.object(ap, "submit_infer_job", side_effect=fake_submit):
+                stats = ap.apply_translate_result("de", "en", chunk, raw)
+    assert stats["mehrdeutig_queued"] == 1
+    assert "woerterbuch.infer.sense_map" in submitted
+    maps = [t for t in ap.list_tasks(status="submitted") if t["kind"] == "sense_map"]
+    assert maps
+
+
 def test_autonomy_tick_reihenfolge_collect_local_dispatch():
     order = []
 
     with patch.object(ap, "collect_infer_tasks", side_effect=lambda: order.append("collect") or {"done": []}):
-        with patch.object(ap, "run_local_example_reuse", side_effect=lambda *a, **k: order.append("local") or {}):
-            with patch.object(ap, "dispatch_recheck", side_effect=lambda *a, **k: order.append("dispatch") or {"dispatched": 0}):
-                with patch.object(ap, "list_tasks", return_value=[]):
-                    ap.autonomy_tick("de")
-    assert order == ["collect", "local", "dispatch"]
+        with patch.object(ap, "run_local_example_reuse", side_effect=lambda *a, **k: order.append("example") or {}):
+            with patch.object(ap, "run_local_evidence", side_effect=lambda *a, **k: order.append("evidence") or {}):
+                with patch.object(ap, "dispatch_all", side_effect=lambda *a, **k: order.append("dispatch") or {"dispatched_total": 0}):
+                    with patch.object(ap, "count_inflight", return_value=0):
+                        ap.autonomy_tick("de")
+    assert order == ["collect", "example", "evidence", "dispatch"]
+
+
+def test_dispatch_all_calls_multiple_kinds():
+    calls = []
+
+    def wrap(name, result):
+        def fn(*a, **k):
+            calls.append(name)
+            return result
+        return fn
+
+    with patch.object(ap, "count_inflight", side_effect=[0, 0, 1, 2, 3, 4, 4]):
+        with patch.object(ap, "dispatch_sense_review", side_effect=wrap("review", {"dispatched": 1})):
+            with patch.object(ap, "dispatch_recheck", side_effect=wrap("recheck", {"dispatched": 1})):
+                with patch.object(ap, "dispatch_translate", side_effect=wrap("translate", {"dispatched": 1})):
+                    with patch.object(ap, "dispatch_link_conflict", side_effect=wrap("link", {"dispatched": 0})):
+                        out = ap.dispatch_all("de", max_inflight=4, limit=4)
+    assert "review" in calls
+    assert out["dispatched_total"] >= 1

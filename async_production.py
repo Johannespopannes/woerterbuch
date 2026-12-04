@@ -2,10 +2,10 @@
 """Asynchrone Wörterbuch-Produktion über prozess modelhub_infer.
 
 Statt ganze Harvester-Skripte synchron zu blockieren:
-  1. dispatch  — Arbeit aus Queues holen, Inferenz-Jobs bei prozess einreichen
-  2. collect   — fertige Jobs abholen, Ergebnisse in die API schreiben
-  3. local     — modellfreie Passes parallel dazwischen (z. B. example_reuse)
-  4. tick/loop — Dauerbetrieb ohne Schedule-Autostart in prozess
+  1. dispatch  — Queues → einzelne Inferenz-Jobs (ohne Warten)
+  2. collect   — fertige Jobs abholen, Fach-API schreiben, Folgejobs ableiten
+  3. local     — modellfreie Passes parallel (example_reuse, evidence)
+  4. tick/loop — Dauerbetrieb
 
 Fachlogik bleibt hier. prozess sieht nur generische modelhub_infer-Jobs.
 """
@@ -17,14 +17,17 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
-from typing import Any
+from typing import Any, Callable
 
 import app.db as db
 from app import prozess_client as pc
+from evidence_pass import process_rows as evidence_process_rows
 from harvester import (
     PROMPT_RECHECK,
     api_get,
+    api_patch,
     api_post,
 )
 
@@ -32,6 +35,44 @@ from harvester import (
 INFER_MODEL = os.environ.get("MODEL_NAME", "mistral-large-4:cloud")
 if ":24b" in INFER_MODEL.lower() or INFER_MODEL.endswith("3.2-24b"):
     INFER_MODEL = "mistral-large-4:cloud"
+
+PROMPT_REVIEW = (
+    "Prüfe vorläufige Wörterbuchbedeutungen sprachwissenschaftlich. "
+    "Erfundene, bloß aus der Schreibweise abgeleitete oder nicht belastbar "
+    "belegte Bedeutungen sind valid=false. Korrigiere bei valid=true Glosse, "
+    "Wortart und eine präzise Beschreibung in der Sprache des Worts. "
+    "Antworte NUR als JSON-Objekt mit den Nummern als Schlüsseln: "
+    '{"1":{"valid":true,"label":"...","wortart":"...",'
+    '"beschreibung":"..."},"2":{"valid":false}}.\n\n'
+)
+
+PROMPT_TRANSLATE = (
+    "Übersetze die folgenden Wörterbuch-BEDEUTUNGEN ins {ziel}. "
+    "Achtung: Es geht um den konkreten Sinn, nicht das Stichwort. "
+    "Mehrere gültige Übersetzungen sind erlaubt (keine Obergrenze)."
+    " Ungefähre "
+    "Entsprechungen bekommen ungefaehr=true — nichts erfinden: wenn "
+    "keine Entsprechung existiert, leere Liste. Antworte NUR mit einem "
+    'JSON-Objekt {"1":[{"wort":"...","ungefaehr":false}],"2":[],...}.'
+    "\n\n"
+)
+
+PROMPT_SENSE_MAP = (
+    "Ordne eine konkrete Wörterbuchbedeutung genau einer semantisch "
+    "gleichen Zielbedeutung zu. Wortartgleichheit allein ist KEIN "
+    "Beleg. Wenn keine Kandidatin eindeutig dieselbe Bedeutung hat, "
+    'antworte mit {"id":null}. Sonst antworte ausschließlich mit '
+    '{"id":ZAHL}.\n'
+)
+
+PROMPT_LINK_CONFLICT = (
+    "Wähle genau einen Belegclaim der Familie {kind}, der zur Bedeutung "
+    "passt. Antworte NUR JSON "
+    '{{"accepted_link_id":ZAHL}} oder {{"accepted_link_id":null}}.\n'
+)
+
+# Default-Übersetzungspaare für Autonomy (env: WB_TRANSLATE_PAIRS=de:en,de:fr)
+DEFAULT_TRANSLATE_PAIRS = (("de", "en"),)
 
 
 def _now() -> str:
@@ -103,6 +144,113 @@ def _row_dict(row: Any) -> dict:
     return {k: row[k] for k in row.keys()}
 
 
+def parse_translate_pairs(raw: str | None = None) -> list[tuple[str, str]]:
+    text = (raw if raw is not None else os.environ.get("WB_TRANSLATE_PAIRS", ""))
+    text = (text or "").strip()
+    if not text:
+        return list(DEFAULT_TRANSLATE_PAIRS)
+    pairs = []
+    for part in text.split(","):
+        part = part.strip()
+        if ":" not in part:
+            continue
+        a, b = part.split(":", 1)
+        a, b = a.strip().lower(), b.strip().lower()
+        if a and b:
+            pairs.append((a, b))
+    return pairs or list(DEFAULT_TRANSLATE_PAIRS)
+
+
+def count_inflight(kind: str | None = None) -> int:
+    n = 0
+    for t in list_tasks(status="submitted", limit=500):
+        td = _row_dict(t)
+        if kind is None or td.get("kind") == kind:
+            n += 1
+    return n
+
+
+def busy_ids_for_kind(kind: str, id_key: str) -> set[int]:
+    busy: set[int] = set()
+    for t in list_tasks(status="submitted", limit=500) + list_tasks(
+        status="pending", limit=100
+    ):
+        td = _row_dict(t)
+        if td.get("kind") != kind:
+            continue
+        try:
+            pl = json.loads(td.get("payload") or "{}")
+        except json.JSONDecodeError:
+            continue
+        for r in pl.get("rows") or []:
+            if r.get(id_key) is not None:
+                busy.add(int(r[id_key]))
+        # Einzelobjekt-Payloads (sense_map)
+        if pl.get(id_key) is not None:
+            busy.add(int(pl[id_key]))
+    return busy
+
+
+def build_chat_body(prompt: str, temperature: float = 0.2,
+                    max_tokens: int = 4096) -> dict:
+    return {
+        "model": INFER_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "enable_thinking": False,
+    }
+
+
+def submit_infer_job(body: dict, *, job_type: str, timeout_s: int = 180) -> dict:
+    client = pc.ProzessClient()
+    return client.submit_job(
+        job_type=job_type,
+        adapter="modelhub_infer",
+        payload={
+            "path": "/chat/completions",
+            "timeout_s": timeout_s,
+            "body": body,
+        },
+        resource_requirements=["model:mistral-large-4:cloud"],
+        priority=100,
+    )
+
+
+def _submit_task_job(
+    *,
+    kind: str,
+    language: str,
+    payload: dict,
+    body: dict,
+    job_type: str,
+    timeout_s: int = 180,
+) -> dict | None:
+    task_id = create_task(kind, language, payload)
+    try:
+        job = submit_infer_job(body, job_type=job_type, timeout_s=timeout_s)
+        jid = job.get("id") or (job.get("job") or {}).get("id")
+        if not jid:
+            update_task(task_id, status="failed", error="no_job_id")
+            return None
+        update_task(task_id, status="submitted", prozess_job_id=str(jid))
+        return {"task_id": task_id, "job_id": jid}
+    except Exception as e:
+        update_task(task_id, status="failed", error=str(e)[:500])
+        return None
+
+
+def _parse_json_obj(raw: str) -> dict:
+    try:
+        m = re.search(r"\{.*\}", raw, re.S)
+        obj = json.loads(m.group(0)) if m else {}
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+# ---------- Recheck ----------
+
 def build_recheck_prompt(chunk: list[dict]) -> str:
     zeilen = []
     for n, row in enumerate(chunk, 1):
@@ -118,32 +266,6 @@ def build_recheck_prompt(chunk: list[dict]) -> str:
     return PROMPT_RECHECK.format(zeilen="\n".join(zeilen))
 
 
-def build_chat_body(prompt: str, temperature: float = 0.2) -> dict:
-    return {
-        "model": INFER_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": temperature,
-        "max_tokens": 4096,
-        "enable_thinking": False,
-    }
-
-
-def submit_infer_job(body: dict, *, job_type: str, timeout_s: int = 180) -> dict:
-    client = pc.ProzessClient()
-    return client.submit_job(
-        job_type=job_type,
-        adapter="modelhub_infer",
-        payload={
-            "path": "/chat/completions",
-            "timeout_s": timeout_s,
-            "body": body,
-            # api_key nicht setzen — prozess nutzt MODEL_API_KEY aus Service-Env
-        },
-        resource_requirements=["model:mistral-large-4:cloud"],
-        priority=100,
-    )
-
-
 def dispatch_recheck(
     language: str,
     *,
@@ -151,9 +273,7 @@ def dispatch_recheck(
     batch_size: int = 4,
     max_inflight: int = 3,
 ) -> dict:
-    """Holt Recheck-Queue, reicht Batches als modelhub_infer-Jobs ein (ohne Warten)."""
-    inflight = list_tasks(status="submitted", limit=200)
-    inflight_n = sum(1 for t in inflight if _row_dict(t).get("kind") == "recheck_batch")
+    inflight_n = count_inflight("recheck_batch")
     slots = max(0, max_inflight - inflight_n)
     if slots <= 0:
         return {"dispatched": 0, "reason": "inflight_cap", "inflight": inflight_n}
@@ -166,20 +286,7 @@ def dispatch_recheck(
     if not rows:
         return {"dispatched": 0, "reason": "queue_empty"}
 
-    # Bereits laufende Entry-IDs nicht erneut einreichen
-    busy: set[int] = set()
-    for t in list_tasks(status="submitted", limit=200) + list_tasks(status="pending", limit=50):
-        td = _row_dict(t)
-        if td.get("kind") != "recheck_batch":
-            continue
-        try:
-            pl = json.loads(td.get("payload") or "{}")
-        except json.JSONDecodeError:
-            continue
-        for r in pl.get("rows") or []:
-            if r.get("entry_id") is not None:
-                busy.add(int(r["entry_id"]))
-
+    busy = busy_ids_for_kind("recheck_batch", "entry_id")
     fresh = [r for r in rows if int(r.get("entry_id") or 0) not in busy]
     dispatched = []
     for i in range(0, min(len(fresh), slots * batch_size), batch_size):
@@ -187,49 +294,20 @@ def dispatch_recheck(
             break
         chunk = fresh[i:i + batch_size]
         prompt = build_recheck_prompt(chunk)
-        body = build_chat_body(prompt)
-        task_id = create_task(
-            "recheck_batch",
-            language,
-            {"rows": chunk, "prompt": prompt, "model": INFER_MODEL},
+        meta = _submit_task_job(
+            kind="recheck_batch",
+            language=language,
+            payload={"rows": chunk, "prompt": prompt, "model": INFER_MODEL},
+            body=build_chat_body(prompt),
+            job_type="woerterbuch.infer.recheck",
         )
-        try:
-            job = submit_infer_job(body, job_type="woerterbuch.infer.recheck")
-            jid = job.get("id") or (job.get("job") or {}).get("id")
-            if not jid:
-                update_task(task_id, status="failed", error="no_job_id")
-                continue
-            update_task(task_id, status="submitted", prozess_job_id=str(jid))
-            dispatched.append({"task_id": task_id, "job_id": jid, "n": len(chunk)})
-        except Exception as e:
-            update_task(task_id, status="failed", error=str(e)[:500])
+        if meta:
+            dispatched.append({**meta, "n": len(chunk)})
     return {"dispatched": len(dispatched), "jobs": dispatched, "model": INFER_MODEL}
 
 
-def _content_from_infer_result(finished: dict) -> str:
-    result = finished.get("result") or {}
-    payload = result.get("result_payload") or {}
-    if not payload:
-        job = finished.get("job") or {}
-        payload = (job.get("detail") or {}).get("result") or {}
-    response = payload.get("response") or {}
-    if isinstance(response, dict):
-        choices = response.get("choices") or []
-        if choices:
-            msg = choices[0].get("message") or {}
-            return str(msg.get("content") or "")
-        if "raw" in response:
-            return str(response["raw"])
-    return str(payload.get("stdout_tail") or "")
-
-
 def apply_recheck_result(language: str, chunk: list[dict], raw: str) -> dict:
-    """Wendet Modell-JSON auf formen/batch + entries/.../recheck an."""
-    try:
-        m = re.search(r"\{.*\}", raw, re.S)
-        obj = json.loads(m.group(0)) if m else {}
-    except Exception:
-        obj = {}
+    obj = _parse_json_obj(raw)
     stats = {"ok": 0, "korrigiert": 0, "offen": 0}
     formen_items = []
     for n, row in enumerate(chunk, 1):
@@ -278,8 +356,446 @@ def apply_recheck_result(language: str, chunk: list[dict], raw: str) -> dict:
     return stats
 
 
-def collect_infer_tasks(limit: int = 20) -> dict:
-    """Holt submitted Tasks ab und schreibt Ergebnisse in die Fach-API."""
+# ---------- Sense review ----------
+
+def build_review_prompt(chunk: list[dict]) -> str:
+    zeilen = "\n".join(
+        f"{i + 1}. {r.get('word')} — {r.get('label')}: "
+        f"{r.get('text') or r.get('definition') or ''}"
+        for i, r in enumerate(chunk)
+    )
+    return PROMPT_REVIEW + zeilen
+
+
+def _normalize_review_rows(rows: list[dict]) -> list[dict]:
+    out = []
+    for row in rows:
+        r = dict(row)
+        r.setdefault("text", r.get("definition") or "")
+        hints = r.get("source_hints") or []
+        if hints and not r.get("text"):
+            r["text"] = (
+                "Übersetzungsträger; Quellen: "
+                + ", ".join(
+                    f"{h.get('language')}:{h.get('word')}" for h in hints[:3]
+                )
+            )
+        out.append(r)
+    return out
+
+
+def dispatch_sense_review(
+    language: str,
+    *,
+    limit: int = 10,
+    batch_size: int = 5,
+    max_inflight: int = 2,
+    queues: tuple[str, ...] = ("review", "translation-review"),
+) -> dict:
+    inflight_n = count_inflight("sense_review")
+    slots = max(0, max_inflight - inflight_n)
+    if slots <= 0:
+        return {"dispatched": 0, "reason": "inflight_cap", "inflight": inflight_n}
+
+    rows: list[dict] = []
+    if "review" in queues:
+        rows.extend(api_get(
+            f"/senses/review-queue?language={language}&limit={limit}"
+        ).get("rows", []))
+    if "translation-review" in queues:
+        rows.extend(_normalize_review_rows(api_get(
+            "/senses/translation-review-queue?"
+            f"language={language}&limit={limit}"
+        ).get("rows", [])))
+    if not rows:
+        return {"dispatched": 0, "reason": "queue_empty"}
+
+    busy = busy_ids_for_kind("sense_review", "sense_id")
+    fresh = [r for r in rows if int(r.get("sense_id") or 0) not in busy]
+    dispatched = []
+    for i in range(0, min(len(fresh), slots * batch_size), batch_size):
+        if len(dispatched) >= slots:
+            break
+        chunk = fresh[i:i + batch_size]
+        prompt = build_review_prompt(chunk)
+        meta = _submit_task_job(
+            kind="sense_review",
+            language=language,
+            payload={
+                "rows": chunk,
+                "prompt": prompt,
+                "model": INFER_MODEL,
+                "source_prefix": "async-sense-review",
+            },
+            body=build_chat_body(prompt, temperature=0, max_tokens=1200),
+            job_type="woerterbuch.infer.sense_review",
+        )
+        if meta:
+            dispatched.append({**meta, "n": len(chunk)})
+    return {"dispatched": len(dispatched), "jobs": dispatched, "model": INFER_MODEL}
+
+
+def apply_sense_review_result(chunk: list[dict], raw: str,
+                              source_prefix: str = "async-sense-review") -> dict:
+    obj = _parse_json_obj(raw)
+    stats = {"reviewed": 0, "rejected": 0, "offen": 0}
+    for index, row in enumerate(chunk, 1):
+        result = obj.get(str(index))
+        if not result or not isinstance(result.get("valid"), bool):
+            stats["offen"] += 1
+            continue
+        valid = bool(result["valid"])
+        try:
+            api_patch(f"/senses/{row['sense_id']}/review", {
+                "valid": valid,
+                "label": str(result.get("label") or row.get("label") or "")[:200],
+                "word_class": str(
+                    result.get("wortart") or row.get("word_class") or "")[:40],
+                "description": str(
+                    result.get("beschreibung")
+                    or row.get("text")
+                    or row.get("definition")
+                    or "")[:1000],
+                "source": f"{source_prefix}:{INFER_MODEL}"[:40],
+            })
+            stats["reviewed" if valid else "rejected"] += 1
+        except Exception as e:
+            print(f"  review {row.get('sense_id')}: {e}", file=sys.stderr)
+            stats["offen"] += 1
+    return stats
+
+
+# ---------- Translate + Sense-Map Folge ----------
+
+def build_translate_prompt(ziel: str, chunk: list[dict]) -> str:
+    zeilen = [
+        f"{r.get('word')} ({r.get('label')}): "
+        f"{str(r.get('text') or '')[:200]}"
+        for r in chunk
+    ]
+    nummeriert = "\n".join(f"{i + 1}. {z}" for i, z in enumerate(zeilen))
+    return PROMPT_TRANSLATE.format(ziel=ziel) + nummeriert
+
+
+def _parse_translate_obj(raw: str) -> dict[str, list[dict]]:
+    obj = _parse_json_obj(raw)
+    erg: dict[str, list[dict]] = {}
+    for k, v in obj.items():
+        eintraege = v if isinstance(v, list) else ([v] if v else [])
+        liste = []
+        for e in eintraege:
+            if isinstance(e, dict) and e.get("wort"):
+                liste.append({
+                    "wort": str(e["wort"]).strip().lower(),
+                    "ungefaehr": bool(e.get("ungefaehr")),
+                })
+            elif isinstance(e, str) and e.strip() and e.strip() != "?":
+                liste.append({"wort": e.strip().lower(), "ungefaehr": False})
+        if liste:
+            erg[str(k)] = liste
+    return erg
+
+
+def dispatch_translate(
+    frm: str,
+    to: str,
+    *,
+    limit: int = 10,
+    batch_size: int = 5,
+    max_inflight: int = 2,
+) -> dict:
+    kind = "translate_batch"
+    inflight_n = count_inflight(kind)
+    slots = max(0, max_inflight - inflight_n)
+    if slots <= 0:
+        return {"dispatched": 0, "reason": "inflight_cap", "inflight": inflight_n,
+                "pair": f"{frm}->{to}"}
+
+    rows = api_get("/senses/translate-queue?" + urllib.parse.urlencode({
+        "from": frm, "to": to, "limit": limit,
+    })).get("rows", [])
+    if not rows:
+        return {"dispatched": 0, "reason": "queue_empty", "pair": f"{frm}->{to}"}
+
+    busy = busy_ids_for_kind(kind, "sense_id")
+    # Auch sense_map-busy vermeiden
+    busy |= busy_ids_for_kind("sense_map", "sense_id")
+    fresh = [r for r in rows if int(r.get("sense_id") or 0) not in busy]
+    dispatched = []
+    for i in range(0, min(len(fresh), slots * batch_size), batch_size):
+        if len(dispatched) >= slots:
+            break
+        chunk = fresh[i:i + batch_size]
+        prompt = build_translate_prompt(to, chunk)
+        meta = _submit_task_job(
+            kind=kind,
+            language=frm,
+            payload={
+                "rows": chunk,
+                "from": frm,
+                "to": to,
+                "prompt": prompt,
+                "model": INFER_MODEL,
+            },
+            body=build_chat_body(prompt, temperature=0, max_tokens=800),
+            job_type="woerterbuch.infer.translate",
+        )
+        if meta:
+            dispatched.append({**meta, "n": len(chunk), "pair": f"{frm}->{to}"})
+    return {
+        "dispatched": len(dispatched),
+        "jobs": dispatched,
+        "model": INFER_MODEL,
+        "pair": f"{frm}->{to}",
+    }
+
+
+def enqueue_sense_map(
+    quell_sinn: dict,
+    ziel_entry_id: int,
+    *,
+    approx: bool,
+    frm: str,
+    to: str,
+) -> dict | None:
+    """Folgejob: mehrdeutigen Zieleintrag auf einen Sinn mappen."""
+    try:
+        sinne = api_get(f"/entries/{ziel_entry_id}/senses").get("senses", [])
+    except Exception:
+        return None
+    if len(sinne) == 1:
+        # kein Modell nötig
+        try:
+            api_post(f"/senses/{quell_sinn['sense_id']}/translations", {
+                "entry_id": ziel_entry_id,
+                "target_sense_id": sinne[0]["id"],
+                "approx": approx,
+                "source": "async-sense-map:single",
+            })
+            return {"applied_direct": True, "target_sense_id": sinne[0]["id"]}
+        except Exception:
+            return None
+    if not sinne:
+        return None
+
+    kandidaten = [{
+        "id": s["id"],
+        "label": s.get("label") or "",
+        "beschreibungen": s.get("definitions") or {},
+    } for s in sinne]
+    prompt = (
+        PROMPT_SENSE_MAP
+        + "Quellbedeutung: "
+        + json.dumps({
+            "wort": quell_sinn.get("word") or "",
+            "label": quell_sinn.get("label") or "",
+            "beschreibung": quell_sinn.get("text") or "",
+        }, ensure_ascii=False)
+        + "\nZielbedeutungen: "
+        + json.dumps(kandidaten, ensure_ascii=False)
+    )
+    sid = int(quell_sinn["sense_id"])
+    if sid in busy_ids_for_kind("sense_map", "sense_id"):
+        return {"skipped": "busy"}
+    return _submit_task_job(
+        kind="sense_map",
+        language=frm,
+        payload={
+            "sense_id": sid,
+            "target_entry_id": ziel_entry_id,
+            "approx": approx,
+            "from": frm,
+            "to": to,
+            "word": quell_sinn.get("word"),
+            "label": quell_sinn.get("label"),
+            "text": quell_sinn.get("text"),
+            "candidate_ids": [s["id"] for s in sinne],
+        },
+        body=build_chat_body(prompt, temperature=0, max_tokens=60),
+        job_type="woerterbuch.infer.sense_map",
+    )
+
+
+def apply_translate_result(
+    frm: str,
+    to: str,
+    chunk: list[dict],
+    raw: str,
+) -> dict:
+    uebers = _parse_translate_obj(raw)
+    stats = {
+        "verknuepft": 0, "fehlend": 0, "doppelt": 0,
+        "mehrdeutig_queued": 0, "fehler": 0, "followups": [],
+    }
+    for n, r in enumerate(chunk, 1):
+        for ziel in uebers.get(str(n), []):
+            try:
+                lu = api_get("/lookup?" + urllib.parse.urlencode({
+                    "word": ziel["wort"], "language": to,
+                }))
+            except Exception:
+                stats["fehlend"] += 1
+                continue
+            if not lu:
+                stats["fehlend"] += 1
+                continue
+            body = {
+                "entry_id": lu["id"],
+                "approx": ziel["ungefaehr"],
+                "source": "async-translate",
+            }
+            try:
+                api_post(f"/senses/{r['sense_id']}/translations", body)
+                stats["verknuepft"] += 1
+            except urllib.error.HTTPError as e:
+                if e.code != 409:
+                    stats["doppelt"] += 1
+                    continue
+                follow = enqueue_sense_map(
+                    r, lu["id"], approx=ziel["ungefaehr"], frm=frm, to=to,
+                )
+                if follow and follow.get("applied_direct"):
+                    stats["verknuepft"] += 1
+                elif follow and follow.get("task_id"):
+                    stats["mehrdeutig_queued"] += 1
+                    stats["followups"].append(follow)
+                else:
+                    stats["doppelt"] += 1
+            except Exception:
+                stats["doppelt"] += 1
+    return stats
+
+
+def apply_sense_map_result(payload: dict, raw: str) -> dict:
+    obj = _parse_json_obj(raw)
+    stats = {"verknuepft": 0, "offen": 0}
+    try:
+        gewaehlt = obj.get("id")
+        gewaehlt = int(gewaehlt) if gewaehlt is not None else None
+    except Exception:
+        gewaehlt = None
+    valid = set(int(x) for x in (payload.get("candidate_ids") or []))
+    if gewaehlt is None or gewaehlt not in valid:
+        stats["offen"] += 1
+        return stats
+    try:
+        api_post(f"/senses/{payload['sense_id']}/translations", {
+            "entry_id": payload["target_entry_id"],
+            "target_sense_id": gewaehlt,
+            "approx": bool(payload.get("approx")),
+            "source": "async-sense-map",
+        })
+        stats["verknuepft"] += 1
+    except Exception as e:
+        print(f"  sense_map {payload.get('sense_id')}: {e}", file=sys.stderr)
+        stats["offen"] += 1
+    return stats
+
+
+# ---------- Link conflict ----------
+
+def dispatch_link_conflict(
+    language: str,
+    *,
+    limit: int = 8,
+    max_inflight: int = 2,
+) -> dict:
+    kind = "link_conflict"
+    inflight_n = count_inflight(kind)
+    slots = max(0, max_inflight - inflight_n)
+    if slots <= 0:
+        return {"dispatched": 0, "reason": "inflight_cap", "inflight": inflight_n}
+
+    rows = api_get(
+        "/senses/link-conflict-queue?" + urllib.parse.urlencode({
+            "language": language, "limit": limit,
+        })
+    ).get("rows", [])
+    if not rows:
+        return {"dispatched": 0, "reason": "queue_empty"}
+
+    busy = busy_ids_for_kind(kind, "sense_id")
+    dispatched = []
+    for row in rows:
+        if len(dispatched) >= slots:
+            break
+        sid = int(row.get("sense_id") or 0)
+        if sid in busy:
+            continue
+        claims = row.get("claims") or []
+        if len(claims) < 2:
+            continue
+        # etymologie bleibt sense_etym vorbehalten
+        if str(row.get("kind") or "") == "etymologie":
+            continue
+        liste = "\n".join(
+            f"- id={c.get('id')}: {c.get('claim') or '(leer)'} "
+            f"[{c.get('source') or ''}] {c.get('url') or ''}"
+            for c in claims
+        )
+        prompt = (
+            PROMPT_LINK_CONFLICT.format(kind=row.get("kind") or "")
+            + f"Wort: {row.get('word')}\n"
+            f"Glosse: {row.get('label') or ''}\n"
+            f"Beschreibung: {str(row.get('text') or '')[:400]}\n"
+            f"Claims:\n{liste}"
+        )
+        meta = _submit_task_job(
+            kind=kind,
+            language=language,
+            payload={"rows": [row], "sense_id": sid, "model": INFER_MODEL},
+            body=build_chat_body(prompt, temperature=0, max_tokens=200),
+            job_type="woerterbuch.infer.link_conflict",
+        )
+        if meta:
+            dispatched.append({**meta, "sense_id": sid})
+    return {"dispatched": len(dispatched), "jobs": dispatched, "model": INFER_MODEL}
+
+
+def apply_link_conflict_result(row: dict, raw: str) -> dict:
+    obj = _parse_json_obj(raw)
+    stats = {"resolved": 0, "offen": 0}
+    accepted = obj.get("accepted_link_id")
+    try:
+        accepted = int(accepted) if accepted is not None else None
+    except Exception:
+        accepted = None
+    if accepted is None:
+        stats["offen"] += 1
+        return stats
+    try:
+        api_post(f"/senses/{row['sense_id']}/links/resolve", {
+            "accepted_link_id": accepted,
+            "source": f"async-link-conflict:{INFER_MODEL}"[:40],
+        })
+        stats["resolved"] += 1
+    except Exception as e:
+        print(f"  link_conflict {row.get('sense_id')}: {e}", file=sys.stderr)
+        stats["offen"] += 1
+    return stats
+
+
+# ---------- Collect ----------
+
+def _content_from_infer_result(finished: dict) -> str:
+    result = finished.get("result") or {}
+    payload = result.get("result_payload") or {}
+    if not payload:
+        job = finished.get("job") or {}
+        payload = (job.get("detail") or {}).get("result") or {}
+    response = payload.get("response") or {}
+    if isinstance(response, dict):
+        choices = response.get("choices") or []
+        if choices:
+            msg = choices[0].get("message") or {}
+            return str(msg.get("content") or "")
+        if "raw" in response:
+            return str(response["raw"])
+    return str(payload.get("stdout_tail") or "")
+
+
+def collect_infer_tasks(limit: int = 30) -> dict:
+    """Holt submitted Tasks ab, schreibt Ergebnisse, leitet Folgejobs ab."""
     client = pc.ProzessClient()
     terminal_ok = {"completed", "completed_with_errors"}
     terminal_bad = {"failed", "cancelled", "lost"}
@@ -319,12 +835,32 @@ def collect_infer_tasks(limit: int = 20) -> dict:
         except json.JSONDecodeError:
             pl = {}
         kind = td.get("kind")
-        apply_stats = {}
+        apply_stats: dict[str, Any] = {}
         if kind == "recheck_batch":
             apply_stats = apply_recheck_result(
                 td.get("language") or "de",
                 list(pl.get("rows") or []),
                 raw,
+            )
+        elif kind == "sense_review":
+            apply_stats = apply_sense_review_result(
+                list(pl.get("rows") or []),
+                raw,
+                source_prefix=str(pl.get("source_prefix") or "async-sense-review"),
+            )
+        elif kind == "translate_batch":
+            apply_stats = apply_translate_result(
+                str(pl.get("from") or td.get("language") or "de"),
+                str(pl.get("to") or "en"),
+                list(pl.get("rows") or []),
+                raw,
+            )
+        elif kind == "sense_map":
+            apply_stats = apply_sense_map_result(pl, raw)
+        elif kind == "link_conflict":
+            rows = list(pl.get("rows") or [])
+            apply_stats = apply_link_conflict_result(
+                rows[0] if rows else pl, raw,
             )
         update_task(
             td["id"],
@@ -335,12 +871,16 @@ def collect_infer_tasks(limit: int = 20) -> dict:
             ),
             error="",
         )
-        done.append({"task_id": td["id"], "job_id": jid, "apply": apply_stats})
+        done.append({
+            "task_id": td["id"], "job_id": jid,
+            "kind": kind, "apply": apply_stats,
+        })
     return {"done": done, "failed": failed, "still_waiting": pending}
 
 
+# ---------- Local passes ----------
+
 def run_local_example_reuse(language: str, limit: int = 20) -> dict:
-    """Modellfreier Pass — läuft lokal parallel zu wartenden Inferenzen."""
     rows = api_get(
         "/senses/example-queue?" + urllib.parse.urlencode({
             "language": language, "limit": limit,
@@ -364,29 +904,111 @@ def run_local_example_reuse(language: str, limit: int = 20) -> dict:
     return stats
 
 
+def run_local_evidence(language: str, limit: int = 20) -> dict:
+    rows = api_get(
+        "/senses/evidence-queue?" + urllib.parse.urlencode({
+            "language": language, "limit": limit,
+        })
+    ).get("rows", [])
+    return evidence_process_rows(rows, mark_recheck=True)
+
+
+# ---------- Dispatch orchestration ----------
+
+def dispatch_all(
+    language: str = "de",
+    *,
+    max_inflight: int = 4,
+    batch_size: int = 4,
+    limit: int = 8,
+    translate_pairs: list[tuple[str, str]] | None = None,
+) -> dict:
+    """Füllt freie Inflight-Slots mit mehreren Fach-Queues (ohne Warten)."""
+    pairs = translate_pairs or parse_translate_pairs()
+    total = count_inflight()
+    free = max(0, max_inflight - total)
+    report: dict[str, Any] = {
+        "inflight_before": total,
+        "slots": free,
+        "kinds": {},
+    }
+    if free <= 0:
+        report["reason"] = "inflight_cap"
+        return report
+
+    # Priorität: Review (Bestandskorrektur) → Recheck → Translate → Link-Konflikt
+    plan: list[tuple[str, Callable[[], dict], int]] = [
+        ("sense_review", lambda: dispatch_sense_review(
+            language, limit=limit, batch_size=min(batch_size, 5),
+            max_inflight=min(2, free),
+        ), 2),
+        ("recheck_batch", lambda: dispatch_recheck(
+            language, limit=limit, batch_size=batch_size,
+            max_inflight=min(2, free),
+        ), 2),
+    ]
+    for frm, to in pairs:
+        plan.append((
+            f"translate:{frm}->{to}",
+            lambda f=frm, t=to: dispatch_translate(
+                f, t, limit=limit, batch_size=min(batch_size, 5),
+                max_inflight=min(2, free),
+            ),
+            1,
+        ))
+    plan.append((
+        "link_conflict",
+        lambda: dispatch_link_conflict(
+            language, limit=limit, max_inflight=min(1, free),
+        ),
+        1,
+    ))
+
+    for name, fn, _cap in plan:
+        free = max(0, max_inflight - count_inflight())
+        if free <= 0:
+            break
+        out = fn()
+        report["kinds"][name] = out
+    report["inflight_after"] = count_inflight()
+    report["dispatched_total"] = sum(
+        int((v or {}).get("dispatched") or 0)
+        for v in report["kinds"].values()
+    )
+    return report
+
+
 def autonomy_tick(
     language: str = "de",
     *,
     dispatch_limit: int = 8,
     batch_size: int = 4,
-    max_inflight: int = 3,
+    max_inflight: int = 4,
     local_example_limit: int = 15,
+    local_evidence_limit: int = 15,
 ) -> dict:
-    """Ein Dauerbetriebs-Tick: collect → local → dispatch (nicht blockierend)."""
+    """collect → lokale Passes → multi-kind dispatch (nicht blockierend)."""
     collected = collect_infer_tasks()
-    local = run_local_example_reuse(language, limit=local_example_limit)
-    dispatched = dispatch_recheck(
+    local = {
+        "example_reuse": run_local_example_reuse(
+            language, limit=local_example_limit,
+        ),
+        "evidence": run_local_evidence(
+            language, limit=local_evidence_limit,
+        ),
+    }
+    dispatched = dispatch_all(
         language,
-        limit=dispatch_limit,
-        batch_size=batch_size,
         max_inflight=max_inflight,
+        batch_size=batch_size,
+        limit=dispatch_limit,
     )
     return {
         "language": language,
         "collected": collected,
-        "local_example_reuse": local,
+        "local": local,
         "dispatched": dispatched,
-        "inflight": len(list_tasks(status="submitted", limit=200)),
+        "inflight": count_inflight(),
     }
 
 
@@ -397,7 +1019,6 @@ def autonomy_loop(
     rounds: int = 0,
     **tick_kw: Any,
 ) -> None:
-    """rounds=0 → endlos. Sonst genau n Ticks."""
     n = 0
     while True:
         n += 1
@@ -412,21 +1033,41 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_d = sub.add_parser("dispatch-recheck", help="Recheck-Batches als Infer-Jobs einreichen")
+    p_d = sub.add_parser("dispatch-recheck", help="Recheck-Batches einreichen")
     p_d.add_argument("--language", default="de")
     p_d.add_argument("--limit", type=int, default=8)
     p_d.add_argument("--batch-size", type=int, default=4)
     p_d.add_argument("--max-inflight", type=int, default=3)
 
-    p_c = sub.add_parser("collect", help="Fertige Infer-Jobs abholen und anwenden")
-    p_c.add_argument("--limit", type=int, default=20)
+    p_dr = sub.add_parser("dispatch-review", help="Sense-Review-Batches einreichen")
+    p_dr.add_argument("--language", default="de")
+    p_dr.add_argument("--limit", type=int, default=10)
+    p_dr.add_argument("--batch-size", type=int, default=5)
+    p_dr.add_argument("--max-inflight", type=int, default=2)
 
-    p_t = sub.add_parser("tick", help="Ein Autonomy-Tick (collect+local+dispatch)")
+    p_dt = sub.add_parser("dispatch-translate", help="Übersetzungs-Batches einreichen")
+    p_dt.add_argument("--from", dest="frm", default="de")
+    p_dt.add_argument("--to", default="en")
+    p_dt.add_argument("--limit", type=int, default=10)
+    p_dt.add_argument("--batch-size", type=int, default=5)
+    p_dt.add_argument("--max-inflight", type=int, default=2)
+
+    p_da = sub.add_parser("dispatch-all", help="Alle Queues (Slots füllen)")
+    p_da.add_argument("--language", default="de")
+    p_da.add_argument("--limit", type=int, default=8)
+    p_da.add_argument("--batch-size", type=int, default=4)
+    p_da.add_argument("--max-inflight", type=int, default=4)
+
+    p_c = sub.add_parser("collect", help="Fertige Infer-Jobs abholen und anwenden")
+    p_c.add_argument("--limit", type=int, default=30)
+
+    p_t = sub.add_parser("tick", help="Ein Autonomy-Tick")
     p_t.add_argument("--language", default="de")
     p_t.add_argument("--limit", type=int, default=8)
     p_t.add_argument("--batch-size", type=int, default=4)
-    p_t.add_argument("--max-inflight", type=int, default=3)
+    p_t.add_argument("--max-inflight", type=int, default=4)
     p_t.add_argument("--example-limit", type=int, default=15)
+    p_t.add_argument("--evidence-limit", type=int, default=15)
 
     p_l = sub.add_parser("loop", help="Dauerbetrieb-Ticks")
     p_l.add_argument("--language", default="de")
@@ -434,8 +1075,9 @@ def main(argv: list[str] | None = None) -> int:
     p_l.add_argument("--rounds", type=int, default=0, help="0=endlos")
     p_l.add_argument("--limit", type=int, default=8)
     p_l.add_argument("--batch-size", type=int, default=4)
-    p_l.add_argument("--max-inflight", type=int, default=3)
+    p_l.add_argument("--max-inflight", type=int, default=4)
     p_l.add_argument("--example-limit", type=int, default=15)
+    p_l.add_argument("--evidence-limit", type=int, default=15)
 
     sub.add_parser("status", help="infer_tasks Status zählen")
 
@@ -445,6 +1087,24 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(dispatch_recheck(
             args.language, limit=args.limit, batch_size=args.batch_size,
             max_inflight=args.max_inflight,
+        ), ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "dispatch-review":
+        print(json.dumps(dispatch_sense_review(
+            args.language, limit=args.limit, batch_size=args.batch_size,
+            max_inflight=args.max_inflight,
+        ), ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "dispatch-translate":
+        print(json.dumps(dispatch_translate(
+            args.frm, args.to, limit=args.limit, batch_size=args.batch_size,
+            max_inflight=args.max_inflight,
+        ), ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "dispatch-all":
+        print(json.dumps(dispatch_all(
+            args.language, max_inflight=args.max_inflight,
+            batch_size=args.batch_size, limit=args.limit,
         ), ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "collect":
@@ -458,6 +1118,7 @@ def main(argv: list[str] | None = None) -> int:
             batch_size=args.batch_size,
             max_inflight=args.max_inflight,
             local_example_limit=args.example_limit,
+            local_evidence_limit=args.evidence_limit,
         ), ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "loop":
@@ -469,6 +1130,7 @@ def main(argv: list[str] | None = None) -> int:
             batch_size=args.batch_size,
             max_inflight=args.max_inflight,
             local_example_limit=args.example_limit,
+            local_evidence_limit=args.evidence_limit,
         )
         return 0
     if args.cmd == "status":

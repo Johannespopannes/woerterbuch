@@ -33,14 +33,17 @@ LANG="${WB_AUTONOMY_LANG:-de}"
 SLEEP="${WB_AUTONOMY_SLEEP_S:-45}"
 LIMIT="${WB_AUTONOMY_LIMIT:-8}"
 BATCH="${WB_AUTONOMY_BATCH:-4}"
-INFLIGHT="${WB_AUTONOMY_INFLIGHT:-3}"
+INFLIGHT="${WB_AUTONOMY_INFLIGHT:-4}"
 EX_LIMIT="${WB_AUTONOMY_EXAMPLE_LIMIT:-20}"
+EV_LIMIT="${WB_AUTONOMY_EVIDENCE_LIMIT:-20}"
+# Optional: WB_TRANSLATE_PAIRS=de:en,de:fr
 
-echo "wb_autonomy start lang=$LANG sleep=$SLEEP model=$MODEL_NAME"
+echo "wb_autonomy start lang=$LANG sleep=$SLEEP model=$MODEL_NAME inflight=$INFLIGHT"
 exec .venv/bin/python -u async_production.py loop \
   --language "$LANG" \
   --sleep-s "$SLEEP" \
   --limit "$LIMIT" \
   --batch-size "$BATCH" \
   --max-inflight "$INFLIGHT" \
-  --example-limit "$EX_LIMIT"
+  --example-limit "$EX_LIMIT" \
+  --evidence-limit "$EV_LIMIT"
