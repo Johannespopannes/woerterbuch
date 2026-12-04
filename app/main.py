@@ -409,6 +409,33 @@ _ENTRY_SELECT = (
 )
 
 
+def _form_row(conn, word: str, language: str):
+    return conn.execute(
+        "SELECT id, word, language, script FROM word_forms"
+        " WHERE word = ? AND language = ?",
+        (word.strip(), language.lower()),
+    ).fetchone()
+
+
+def _linked_lexeme_rows(conn, form_id: int, include_candidates: bool = False):
+    sql = f"{_ENTRY_SELECT} WHERE w.id = ?"
+    if not include_candidates:
+        sql += " AND l.status <> 'candidate'"
+    sql += " ORDER BY l.id"
+    return conn.execute(sql, (form_id,)).fetchall()
+
+
+def _head_form_for_lexeme(conn, lexeme_id: int):
+    return conn.execute(
+        "SELECT w.id, w.word, w.language, w.script"
+        " FROM word_forms w"
+        " JOIN readings r ON r.form_id = w.id"
+        " WHERE r.lexeme_id = ?"
+        " ORDER BY r.id LIMIT 1",
+        (lexeme_id,),
+    ).fetchone()
+
+
 def _fetch_existing(language: str, words: list[str]) -> set[str]:
     conn = get_conn()
     try:
@@ -452,11 +479,11 @@ def _set_main_image(conn, lexeme_id: int, filename: str) -> None:
 
 
 def _find_word(conn, word: str, language: str):
-    return conn.execute(
-        f"{_ENTRY_SELECT} WHERE w.word = ? AND w.language = ?"
-        " AND l.status <> 'candidate'",
-        (word, language.lower()),
-    ).fetchone()
+    form = _form_row(conn, word, language)
+    if not form:
+        return None
+    rows = _linked_lexeme_rows(conn, form["id"])
+    return rows[0] if rows else None
 
 
 # ---------- Endpunkte: statische Seiten ----------
@@ -692,15 +719,20 @@ def analyze_word_form(body: LexemeAnalysisIn, _=Depends(require_api_key)):
         if not form:
             raise HTTPException(404, f"Wortform {body.form_id} nicht gefunden")
         existing = conn.execute(
+            "SELECT r.lexeme_id, l.lemma, l.word_class, l.status FROM readings r"
+            " JOIN lexemes l ON l.id = r.lexeme_id"
+            " WHERE r.form_id = ? AND r.lexeme_id IS NOT NULL"
+            " ORDER BY r.id",
+            (body.form_id,)).fetchone()
+        exact = conn.execute(
             "SELECT r.lexeme_id, l.status FROM readings r"
             " JOIN lexemes l ON l.id = r.lexeme_id"
-            " WHERE r.form_id = ? AND r.lexeme_id IS NOT NULL LIMIT 1",
-            (body.form_id,)).fetchone()
-        if existing and existing["status"] != "candidate":
-            raise HTTPException(
-                409, f"Wortform {body.form_id} ist bereits analysiert")
-        if existing:
-            lexeme_id = existing["lexeme_id"]
+            " WHERE r.form_id = ? AND l.lemma = ? AND l.word_class = ?"
+            " ORDER BY r.id LIMIT 1",
+            (body.form_id, body.lemma.strip(), body.word_class.strip()),
+        ).fetchone()
+        if exact:
+            lexeme_id = exact["lexeme_id"]
             conn.execute(
                 "UPDATE lexemes SET lemma = ?, word_class = ?,"
                 " status = 'provisional', source = ? WHERE id = ?",
@@ -712,7 +744,10 @@ def analyze_word_form(body: LexemeAnalysisIn, _=Depends(require_api_key)):
                 (lexeme_id, form["language"], body.definition.strip(),
                  body.source))
             conn.commit()
-            row = _find_word(conn, form["word"], form["language"])
+            row = conn.execute(
+                f"{_ENTRY_SELECT} WHERE w.id = ? AND l.id = ?",
+                (body.form_id, lexeme_id),
+            ).fetchone()
             return _entry_from_row(conn, row)
         # IDs sind fachlich unabhängig. Wo die alte Träger-ID noch frei ist,
         # bleibt sie aus Kompatibilität stabil; andernfalls erhält das Lexem
@@ -747,7 +782,10 @@ def analyze_word_form(body: LexemeAnalysisIn, _=Depends(require_api_key)):
             (lexeme_id, form["language"], body.definition.strip(),
              body.source))
         conn.commit()
-        row = _find_word(conn, form["word"], form["language"])
+        row = conn.execute(
+            f"{_ENTRY_SELECT} WHERE w.id = ? AND l.id = ?",
+            (body.form_id, lexeme_id),
+        ).fetchone()
         return _entry_from_row(conn, row)
     except HTTPException:
         conn.rollback()
@@ -1040,19 +1078,37 @@ def formen(word: str, language: str):
     lang = language.lower()
     conn = get_conn()
     try:
-        row = _find_word(conn, word.strip(), lang)
-        if not row:
+        form = _form_row(conn, word, lang)
+        if not form:
             raise HTTPException(404, f"'{word}' nicht gefunden ({lang})")
-        lemma = row["lemma"] or row["word"]
+        lex_rows = _linked_lexeme_rows(conn, form["id"])
+        if not lex_rows:
+            return {"word": form["word"], "lemma": None, "lemmas": [],
+                    "forms": [{"word": form["word"], "form": "",
+                               "script": form["script"] or ""}]}
+        lex_ids = [r["id"] for r in lex_rows]
+        lemmas = sorted({r["lemma"] for r in lex_rows if r["lemma"]})
+        marks = ",".join("?" for _ in lex_ids)
         rows = conn.execute(
-            f"{_ENTRY_SELECT} WHERE w.language = ?"
-            " AND (l.lemma = ? OR w.word = ?) ORDER BY w.word",
-            (lang, lemma, lemma),
+            "SELECT DISTINCT w.word, w.script, lf.cell FROM lexeme_forms lf"
+            " JOIN word_forms w ON w.id = lf.form_id"
+            f" WHERE lf.lexeme_id IN ({marks}) ORDER BY w.word",
+            lex_ids,
         ).fetchall()
-        forms = [{"word": r["word"],
-                  "form": _attrs(r).get("form") or "",
-                  "script": r["script"] or ""} for r in rows]
-        return {"word": row["word"], "lemma": lemma, "forms": forms}
+        forms = []
+        for r in rows:
+            form_label = ""
+            try:
+                path = json.loads(r["cell"] or "[]")
+                if path:
+                    form_label = " / ".join(path)
+            except Exception:
+                form_label = r["cell"] or ""
+            forms.append({"word": r["word"], "form": form_label,
+                          "script": r["script"] or ""})
+        return {"word": form["word"],
+                "lemma": lemmas[0] if len(lemmas) == 1 else None,
+                "lemmas": lemmas, "forms": forms}
     finally:
         conn.close()
 
@@ -1064,26 +1120,25 @@ def formen_batch(batch: FormBatchIn, _=Depends(require_api_key)):
     conn = get_conn()
     try:
         for it in batch.items:
-            row = conn.execute(
-                "SELECT w.id, l.attrs FROM word_forms w JOIN lexemes l"
-                " ON l.id = w.id"
-                " WHERE w.word = ? AND w.language = ?",
-                (it.word.strip(), it.language.lower()),
-            ).fetchone()
-            if not row:
+            form = _form_row(conn, it.word, it.language)
+            if not form:
                 missing += 1
                 continue
-            attrs = _attrs(row)
-            attrs["form"] = it.form.strip()
-            cur = conn.execute(
-                "UPDATE lexemes SET lemma = ?, attrs = ? WHERE id = ?",
-                (it.lemma.strip(), json.dumps(attrs, ensure_ascii=False),
-                 row["id"]),
-            )
-            if cur.rowcount:
-                updated += 1
-            else:
+            lex_rows = _linked_lexeme_rows(conn, form["id"], include_candidates=True)
+            if not lex_rows:
                 missing += 1
+                continue
+            changed = 0
+            for row in lex_rows:
+                attrs = _attrs(row)
+                attrs["form"] = it.form.strip()
+                cur = conn.execute(
+                    "UPDATE lexemes SET lemma = ?, attrs = ? WHERE id = ?",
+                    (it.lemma.strip(), json.dumps(attrs, ensure_ascii=False),
+                     row["id"]),
+                )
+                changed += cur.rowcount
+            updated += changed
         conn.commit()
     finally:
         conn.close()
@@ -1148,16 +1203,32 @@ def grammatik(word: str, language: str):
     lang = language.lower()
     conn = get_conn()
     try:
-        row = _find_word(conn, word.strip(), lang)
-        lemma = (row["lemma"] or word.strip()) if row else word.strip()
-        g = conn.execute(
-            f"{_ENTRY_SELECT} WHERE w.language = ? AND l.lemma = ?"
-            " ORDER BY w.id LIMIT 1",
-            (lang, lemma),
-        ).fetchone()
-        if not g:
+        form = _form_row(conn, word, lang)
+        if form:
+            lex_rows = _linked_lexeme_rows(conn, form["id"])
+            if len(lex_rows) > 1:
+                raise HTTPException(
+                    409,
+                    {"error": "ambiguous_form",
+                     "form_id": form["id"],
+                     "lexeme_ids": [r["id"] for r in lex_rows]},
+                )
+            if len(lex_rows) == 1:
+                return _grammar_for_lexeme(conn, lex_rows[0])
+        lex_rows = conn.execute(
+            "SELECT * FROM lexemes WHERE language = ? AND lemma = ?"
+            " AND status <> 'candidate' ORDER BY id",
+            (lang, word.strip()),
+        ).fetchall()
+        if len(lex_rows) > 1:
+            raise HTTPException(
+                409,
+                {"error": "ambiguous_lemma", "lemma": word.strip(),
+                 "lexeme_ids": [r["id"] for r in lex_rows]},
+            )
+        if not lex_rows:
             raise HTTPException(404, f"Keine Grammatik für '{word}' ({lang})")
-        return _grammar_for_lexeme(conn, g)
+        return _grammar_for_lexeme(conn, lex_rows[0])
     finally:
         conn.close()
 
@@ -1177,12 +1248,23 @@ def grammatik_batch(batch: GrammarBatchIn, _=Depends(require_api_key)):
     Paradigma ersetzt die bisherigen Zellen dieser Lexeme.
     """
     conn = get_conn()
-    updated = new = 0
+    updated = new = ambiguous = 0
     try:
         for it in batch.items:
             lang = it.language.lower()
             lemma = it.lemma.strip()
-            lex_ids = _lexem_ids_fuer_lemma(conn, lang, lemma)
+            if it.word_class:
+                lex_ids = [r["id"] for r in conn.execute(
+                    "SELECT id FROM lexemes WHERE language = ? AND lemma = ?"
+                    " AND status <> 'candidate'"
+                    " AND (word_class = ? OR word_class = '')",
+                    (lang, lemma, it.word_class),
+                ).fetchall()]
+            else:
+                lex_ids = _lexem_ids_fuer_lemma(conn, lang, lemma)
+                if len(lex_ids) > 1:
+                    ambiguous += 1
+                    continue
             if not lex_ids:
                 conn.execute(
                     "INSERT INTO lexemes (language, lemma, word_class,"
@@ -1244,7 +1326,7 @@ def grammatik_batch(batch: GrammarBatchIn, _=Depends(require_api_key)):
         conn.commit()
     finally:
         conn.close()
-    return {"updated": updated, "new": new}
+    return {"updated": updated, "new": new, "ambiguous": ambiguous}
 
 
 @app.get("/languages")
@@ -2092,14 +2174,8 @@ def _bundle_fuer_lexem(conn, form_row, lex_row) -> dict:
     links = [{"kind": l["kind"], "url": l["url"]} for l in conn.execute(
         "SELECT kind, url FROM source_links WHERE lexeme_id = ? ORDER BY kind",
         (lex_id,)).fetchall()]
-    # Grammatik: Wortart/Merkmale dieses Lexems + Paradigma der Familie
-    # (lemma-gemittelt, wie /grammatik).
-    g = conn.execute(
-        f"{_ENTRY_SELECT} WHERE w.language = ? AND l.lemma = ?"
-        " ORDER BY w.id LIMIT 1",
-        (lex_row["language"], lex_row["lemma"] or form_row["word"]),
-    ).fetchone()
-    grammar = _grammar_for_lexeme(conn, g) if g else None
+    # Grammatik lexembezogen: Wortart/Merkmale dieses Lexems + dessen Paradigma.
+    grammar = _grammar_for_lexeme(conn, lex_row)
     # Lesart (genau diese Form+Lexem-Kombination) mit Aussprache und Audio
     reading = conn.execute(
         "SELECT id FROM readings WHERE form_id = ? AND lexeme_id = ?",
@@ -2197,16 +2273,7 @@ def wortdaten(word: str, language: str):
             (word.strip(), language.lower())).fetchone()
         if not form:
             raise HTTPException(404, f"'{word}' nicht gefunden ({language})")
-        # Lesarten = (form, lexeme)-Paare; Fallback: das 1:1-Lexem der Form
-        lesarten = conn.execute(
-            f"{_ENTRY_SELECT} WHERE w.id = ?"
-            " AND l.status <> 'candidate' ORDER BY l.id",
-            (form["id"],)).fetchall()
-        if not lesarten:
-            lex = conn.execute(
-                f"{_ENTRY_SELECT} WHERE w.id = ?"
-                " AND l.status <> 'candidate'", (form["id"],)).fetchone()
-            lesarten = [lex] if lex else []
+        lesarten = _linked_lexeme_rows(conn, form["id"])
         lexemes = [_bundle_fuer_lexem(conn, form, lr) for lr in lesarten]
         return {
             "form": {"id": form["id"], "word": form["word"],
@@ -2225,10 +2292,17 @@ def bilder_neu(limit: int = Query(default=12, le=30)):
     conn = get_conn()
     try:
         rows = conn.execute(
-            "SELECT li.filename AS filename, w.word AS word, "
-            "       w.language AS language, li.lexeme_id AS entry_id "
+            "SELECT li.filename AS filename, "
+            "       COALESCE((SELECT w.word FROM readings r"
+            "                 JOIN word_forms w ON w.id = r.form_id"
+            "                 WHERE r.lexeme_id = li.lexeme_id"
+            "                 ORDER BY r.id LIMIT 1), '') AS word, "
+            "       COALESCE((SELECT w.language FROM readings r"
+            "                 JOIN word_forms w ON w.id = r.form_id"
+            "                 WHERE r.lexeme_id = li.lexeme_id"
+            "                 ORDER BY r.id LIMIT 1), '') AS language, "
+            "       li.lexeme_id AS entry_id "
             "FROM lexeme_images li "
-            "JOIN word_forms w ON w.id = li.lexeme_id "
             "ORDER BY li.id DESC LIMIT ?",
             (limit,),
         ).fetchall()
@@ -2316,7 +2390,8 @@ def raten_next(request: Request, response: Response,
            "  AND li.is_main = 1) AS image,"
            " (SELECT COUNT(*) FROM ratings r WHERE r.lexeme_id = l.id "
            " AND r.kind = 'image') AS votes "
-           "FROM lexemes l JOIN word_forms w ON w.id = l.id "
+           "FROM lexemes l JOIN readings rw ON rw.lexeme_id = l.id "
+           "JOIN word_forms w ON w.id = rw.form_id "
            "WHERE EXISTS (SELECT 1 FROM lexeme_images li"
            " WHERE li.lexeme_id = l.id AND li.is_main = 1)")
     params: list = []
@@ -3019,8 +3094,12 @@ def anhoeren(word: str, language: str = "de", voice: str | None = None,
     conn = get_conn()
     try:
         row = conn.execute(
-            "SELECT w.id, w.word, l.id AS lex_id FROM word_forms w"
-            " JOIN lexemes l ON l.id = w.id"
+            "SELECT w.id, w.word,"
+            " (SELECT r.lexeme_id FROM readings r"
+            "  JOIN lexemes l ON l.id = r.lexeme_id"
+            "  WHERE r.form_id = w.id AND l.status <> 'candidate'"
+            "  ORDER BY r.id LIMIT 1) AS lex_id"
+            " FROM word_forms w"
             " WHERE w.word = ? AND w.language = ?",
             (wort, lang),
         ).fetchone()

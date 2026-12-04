@@ -26,9 +26,17 @@ KEY = {"X-API-Key": API_KEY} if API_KEY else {}
 
 
 def _eintrag(word, lang):
-    r = client.post("/entries", json={"word": word, "language": lang}, headers=KEY)
-    assert r.status_code == 201, r.text
-    return r.json()["id"]
+    r = client.post(
+        "/word-forms/batch",
+        json={"forms": [{"word": word, "language": lang}]},
+        headers=KEY,
+    )
+    assert r.status_code == 200, r.text
+    rows = client.get(
+        "/word-forms", params={"language": lang, "prefix": word}
+    ).json()
+    assert rows, rows
+    return rows[0]["form_id"]
 
 
 def test_stimmen_liste():
@@ -47,29 +55,29 @@ def test_stimmen_liste():
 
 
 def test_anhoeren_tn_404():
-    _eintrag("دار", "tn")
-    r = client.get("/anhoeren", params={"word": "دار", "language": "tn"})
+    _eintrag("دارصوت", "tn")
+    r = client.get("/anhoeren", params={"word": "دارصوت", "language": "tn"})
     assert r.status_code == 404
 
 
 def test_anhoeren_stimme_unbekannt():
-    wid = _eintrag("Haus", "de")
+    wid = _eintrag("HausAudio", "de")
     r = client.get("/anhoeren",
-                   params={"word": "Haus", "language": "de", "voice": "xyz"})
+                   params={"word": "HausAudio", "language": "de", "voice": "xyz"})
     assert r.status_code == 404
     # bekannte Stimme, aber Cache-Datei fehlt -> Syntheseversuch -> 503
     # (kein Piper im Test) — vorher darf kein 500 aus Regexp/Validierung kommen
     r2 = client.get("/anhoeren",
-                    params={"word": "Haus", "language": "de", "voice": "thorsten"})
+                    params={"word": "HausAudio", "language": "de", "voice": "thorsten"})
     assert r2.status_code in (500, 503)
 
 
 def test_anhoeren_gecached():
-    wid = _eintrag("Baum", "de")
+    wid = _eintrag("BaumAudio", "de")
     cache = _test_audio / f"de-{wid}-thorsten.wav"
     cache.write_bytes(b"RIFF-fake")
     r = client.get("/anhoeren",
-                   params={"word": "Baum", "language": "de", "voice": "thorsten"})
+                   params={"word": "BaumAudio", "language": "de", "voice": "thorsten"})
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("audio/wav")
     # arabisches Wort: Regex akzeptiert, Synthese fehlt -> 500/503, kein 400
@@ -79,10 +87,50 @@ def test_anhoeren_gecached():
     assert r2.status_code in (500, 503)
 
 
+def test_anhoeren_findet_audio_bei_getrennter_lexem_id():
+    r = client.post(
+        "/word-forms/batch",
+        json={"forms": [{"word": "Lesartwort", "language": "de"}]},
+        headers=KEY,
+    )
+    assert r.status_code == 200, r.text
+    form = client.get(
+        "/word-forms", params={"language": "de", "prefix": "Lesartwort"}
+    ).json()[0]
+    conn = db.get_conn()
+    try:
+        cur = conn.execute(
+            "INSERT INTO lexemes (language, lemma, source)"
+            " VALUES ('de', 'Lesartwort', 'test')"
+        )
+        lex_id = cur.lastrowid
+        conn.execute(
+            "INSERT INTO readings (form_id, lexeme_id, source)"
+            " VALUES (?, ?, 'test')",
+            (form["form_id"], lex_id),
+        )
+        conn.execute(
+            "INSERT INTO reading_audio (reading_id, voice, length_scale, filename)"
+            " VALUES ((SELECT id FROM readings WHERE form_id = ? AND lexeme_id = ?),"
+            " ?, ?, ?)",
+            (form["form_id"], lex_id, "thorsten", 1.0, "de-lesartwort-thorsten.wav"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    (_test_audio / "de-lesartwort-thorsten.wav").write_bytes(b"RIFF-fake")
+    r = client.get(
+        "/anhoeren",
+        params={"word": "Lesartwort", "language": "de", "voice": "thorsten"},
+    )
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("audio/wav")
+
+
 def test_anhoeren_length_scale_validiert():
-    wid = _eintrag("Katze", "de")
+    wid = _eintrag("KatzeAudio", "de")
     r = client.get("/anhoeren",
-                   params={"word": "Katze", "language": "de",
+                   params={"word": "KatzeAudio", "language": "de",
                            "length_scale": 9.0})
     assert r.status_code == 400
 

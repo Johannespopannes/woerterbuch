@@ -164,6 +164,106 @@ def test_flexionsform_verweist_auf_dasselbe_lexem():
     assert bundle["lexemes"][0]["lemma"] == "Flexkopf"
 
 
+def test_mehrere_lexeme_pro_schreibweise_bleiben_getrennt():
+    r = client.post(
+        "/word-forms/batch",
+        json={"forms": [{"word": "Bank", "language": "de"}]},
+        headers=KEY)
+    assert r.status_code == 200, r.text
+    form = client.get(
+        "/word-forms", params={"language": "de", "prefix": "Bank"}
+    ).json()[0]
+    for wortart, text in (
+        ("Substantiv", "Sitzmöbel"),
+        ("Verb", "mit einer Kurve abkippen"),
+    ):
+        r = client.post(
+            "/lexemes/analyze",
+            json={"form_id": form["form_id"], "lemma": "Bank",
+                  "word_class": wortart, "definition": text,
+                  "source": "test-analyse"},
+            headers=KEY)
+        assert r.status_code == 201, r.text
+    bundle = client.get(
+        "/wortdaten", params={"word": "Bank", "language": "de"}
+    ).json()
+    assert sorted((lex["lemma"], lex["word_class"]) for lex in bundle["lexemes"]) == [
+        ("Bank", "Substantiv"),
+        ("Bank", "Verb"),
+    ]
+    g = client.get("/grammatik", params={"word": "Bank", "language": "de"})
+    assert g.status_code == 409
+    assert g.json()["detail"]["error"] == "ambiguous_form"
+
+
+def test_grammatik_batch_laesst_unklare_lemmafaelle_offen():
+    r = client.post(
+        "/word-forms/batch",
+        json={"forms": [{"word": "Lauf", "language": "de"}]},
+        headers=KEY)
+    assert r.status_code == 200, r.text
+    form = client.get(
+        "/word-forms", params={"language": "de", "prefix": "Lauf"}
+    ).json()[0]
+    for wortart in ("Substantiv", "Verb"):
+        r = client.post(
+            "/lexemes/analyze",
+            json={"form_id": form["form_id"], "lemma": "Lauf",
+                  "word_class": wortart, "definition": f"{wortart} Test",
+                  "source": "test-analyse"},
+            headers=KEY)
+        assert r.status_code == 201, r.text
+    r = client.post(
+        "/grammatik/batch",
+        json={"items": [{
+            "language": "de", "lemma": "Lauf",
+            "gender": "maskulin",
+        }]},
+        headers=KEY)
+    assert r.status_code == 200, r.text
+    assert r.json()["ambiguous"] == 1
+
+
+def test_formen_batch_nutzt_lesart_statt_id_gleichheit():
+    r = client.post(
+        "/word-forms/batch",
+        json={"forms": [{"word": "FormLink", "language": "de"}]},
+        headers=KEY)
+    assert r.status_code == 200, r.text
+    form = client.get(
+        "/word-forms", params={"language": "de", "prefix": "FormLink"}
+    ).json()[0]
+    conn = db.get_conn()
+    try:
+        cur = conn.execute(
+            "INSERT INTO lexemes (language, lemma, source)"
+            " VALUES ('de', 'Altlemma', 'test')"
+        )
+        lex_id = cur.lastrowid
+        conn.execute(
+            "INSERT INTO readings (form_id, lexeme_id, source)"
+            " VALUES (?, ?, 'test')",
+            (form["form_id"], lex_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    r = client.post(
+        "/formen/batch",
+        json={"items": [{
+            "word": "FormLink", "language": "de",
+            "lemma": "NeuLemma", "form": "Plural"
+        }]},
+        headers=KEY)
+    assert r.status_code == 200, r.text
+    bundle = client.get(
+        "/wortdaten", params={"word": "FormLink", "language": "de"}
+    ).json()
+    assert bundle["lexemes"][0]["id"] == lex_id
+    assert bundle["lexemes"][0]["lemma"] == "NeuLemma"
+    assert bundle["lexemes"][0]["attrs"]["form"] == "Plural"
+
+
 def test_wortform_und_lexem_ids_sind_unabhaengig():
     r = client.post(
         "/word-forms/batch",
@@ -175,11 +275,14 @@ def test_wortform_und_lexem_ids_sind_unabhaengig():
     ).json()[0]
     conn = db.get_conn()
     try:
-        conn.execute(
-            "INSERT INTO lexemes (id, language, lemma, source)"
-            " VALUES (?, 'de', 'anderes Lexem', 'test')",
-            (form["form_id"],))
-        conn.commit()
+        try:
+            conn.execute(
+                "INSERT INTO lexemes (id, language, lemma, source)"
+                " VALUES (?, 'de', 'anderes Lexem', 'test')",
+                (form["form_id"],))
+            conn.commit()
+        except Exception:
+            conn.rollback()
     finally:
         conn.close()
     r = client.post(
