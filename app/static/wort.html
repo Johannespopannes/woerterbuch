@@ -24,6 +24,17 @@
   .wsub { color: var(--muted); letter-spacing: .06em; font-size: .85rem; }
   .aussprache { color: var(--muted); font-size: .88rem; margin-top: .3rem; }
   .aussprache .transkript { margin-right: .8rem; }
+  .lex-aussprache { color: var(--muted); font-size: .88rem; margin: .35rem 0 .55rem; }
+  .lex-aussprache .transkript {
+    display: inline-flex; align-items: center; gap: .35rem; margin-right: .7rem;
+  }
+  .lex-aussprache button.ton-klein {
+    font: inherit; font-size: .75rem; padding: .12rem .45rem; border-radius: 999px;
+    border: 1px solid var(--line); background: var(--card); color: var(--ink);
+    cursor: pointer;
+  }
+  .lex-aussprache button.ton-klein:hover { border-color: var(--accent); color: var(--accent); }
+  .lex-aussprache button.ton-klein:disabled { opacity: .55; cursor: default; }
   .schriften { display: flex; flex-wrap: wrap; gap: .4rem; margin: .5rem 0 .25rem; }
   .schriften a {
     display: inline-block; padding: .18rem .7rem; border-radius: 999px;
@@ -225,6 +236,25 @@ const word = p.get('word') || '';
 const lang = p.get('lang') || 'de';
 document.getElementById('wort').textContent = word;
 
+let aktiveLesartId = null;
+let aktivePronId = null;
+
+function stimmeKey() {
+  const sel = document.getElementById('stimme');
+  return (sel && sel.value) || null;
+}
+
+function anhoerenUrl(entryId, pronunciationId) {
+  const q = new URLSearchParams({ word, language: lang });
+  const v = stimmeKey();
+  if (v) q.set('voice', v);
+  const eid = entryId != null ? entryId : aktiveLesartId;
+  if (eid != null) q.set('entry_id', String(eid));
+  const pid = pronunciationId != null ? pronunciationId : aktivePronId;
+  if (pid != null) q.set('pronunciation_id', String(pid));
+  return '/anhoeren?' + q;
+}
+
 const STOP = new Set(('der die das den dem des ein eine und oder aber mit von zu in im an auf aus bei nach über als auch nicht ich du er sie es wir ihr man sich so wie wenn dann noch schon zum zur vom').split(' '));
 
 function linkify(el, text) {
@@ -309,6 +339,67 @@ function ladeTlhGrammatik() {
 }
 
 // ---------- Eine Lesart (Lexem) komplett generisch aus dem Bundle rendern
+function spielAudio(url, btn, idleLabel) {
+  if (btn) {
+    btn.disabled = true;
+    const prev = btn.textContent;
+    btn.textContent = '…';
+    const fertig = () => {
+      btn.disabled = false;
+      btn.textContent = idleLabel || prev;
+    };
+    const a = new Audio(url);
+    a.addEventListener('ended', fertig);
+    a.addEventListener('error', fertig);
+    a.play().catch(fertig);
+    return;
+  }
+  new Audio(url).play().catch(() => {});
+}
+
+function renderLexAussprache(lex, anzahl) {
+  const rd = (lex.readings || []).find(x => (x.pronunciations || []).length)
+    || (lex.readings || [])[0];
+  if (!rd) return null;
+  const prons = rd.pronunciations || [];
+  const box = document.createElement('div');
+  box.className = 'lex-aussprache';
+  if (!prons.length) {
+    if (anzahl <= 1) return null;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ton-klein';
+    btn.textContent = '🔊 Lesart';
+    btn.title = 'Diese Lesart anhören';
+    btn.addEventListener('click', () => {
+      aktiveLesartId = lex.id;
+      aktivePronId = null;
+      spielAudio(anhoerenUrl(lex.id, null), btn, '🔊 Lesart');
+    });
+    box.appendChild(btn);
+    return box;
+  }
+  for (const pr of prons) {
+    const s = document.createElement('span');
+    s.className = 'transkript';
+    s.appendChild(document.createTextNode(
+      (pr.transcription || '') + (pr.note ? ' (' + pr.note + ')' : '')));
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ton-klein';
+    btn.textContent = '🔊';
+    btn.title = 'Diese Aussprache anhören';
+    btn.addEventListener('click', () => {
+      aktiveLesartId = lex.id;
+      aktivePronId = pr.id || null;
+      spielAudio(anhoerenUrl(lex.id, pr.id || null), btn, '🔊');
+    });
+    s.appendChild(btn);
+    box.appendChild(s);
+  }
+  return box;
+}
+
 function renderLexem(lex, index, anzahl) {
   const sec = document.createElement('section');
   sec.className = 'lexem';
@@ -336,6 +427,9 @@ function renderLexem(lex, index, anzahl) {
     }
     sec.appendChild(kopf);
   }
+
+  const aussprache = renderLexAussprache(lex, anzahl);
+  if (aussprache) sec.appendChild(aussprache);
 
   if (lex.sprache_unsicher) {
     const w = document.createElement('div');
@@ -921,9 +1015,10 @@ async function load() {
   document.getElementById('wsub').textContent =
     WB.sprachName(lang) + (klassen.length ? ' · ' + klassen.join(' / ') : '');
 
-  // Aussprache der ersten Lesart, die Transkriptionen trägt
-  for (const lex of lexemes) {
-    const rd = (lex.readings || []).find(x => (x.pronunciations || []).length);
+  // Kopf-Aussprache nur bei genau einer Lesart (sonst je Lesart-Abschnitt)
+  if (lexemes.length === 1) {
+    const rd = (lexemes[0].readings || [])
+      .find(x => (x.pronunciations || []).length);
     if (rd) {
       const ap = document.getElementById('aussprache');
       ap.innerHTML = '';
@@ -935,7 +1030,6 @@ async function load() {
         ap.appendChild(s);
       }
       show(ap, true);
-      break;
     }
   }
 
@@ -1015,17 +1109,13 @@ async function load() {
   } catch (_) {}
 
   // Wort anhören (Piper); Audio wird auf dem Server gecacht.
+  // entry_id / pronunciation_id wählen die Lesart bzw. Aussprachevariante.
+  aktiveLesartId = lexemes[0].id;
+  aktivePronId = null;
   const stimmeSel = document.getElementById('stimme');
   let stimmenCache = null;
   let eigeneStimme = null;
 
-  function stimmeKey() { return stimmeSel.value || null; }
-  function anhoerenUrl() {
-    const q = new URLSearchParams({ word, language: lang });
-    const v = stimmeKey();
-    if (v) q.set('voice', v);
-    return '/anhoeren?' + q;
-  }
   function sbStand(v) {
     const d = (stimmenCache || []).find(x => x.language === lang);
     const vo = d && d.voices.find(x => x.key === v);
@@ -1078,16 +1168,7 @@ async function load() {
 
   document.getElementById('ton').addEventListener('click', () => {
     const btn = document.getElementById('ton');
-    btn.disabled = true;
-    btn.textContent = '⏳ Lade …';
-    const a = new Audio(anhoerenUrl());
-    a.play().catch(() => {});
-    a.addEventListener('ended', () => {
-      btn.disabled = false; btn.textContent = '🔊 Anhören';
-    });
-    a.addEventListener('error', () => {
-      btn.disabled = false; btn.textContent = '🔊 (nicht verfügbar)';
-    });
+    spielAudio(anhoerenUrl(aktiveLesartId, aktivePronId), btn, '🔊 Anhören');
   });
 }
 load();

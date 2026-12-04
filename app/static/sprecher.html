@@ -103,9 +103,10 @@ function spiel(url, btn) {
   a.play();
 }
 
-function anhoerenUrl(word, voiceKey, ls) {
+function anhoerenUrl(word, voiceKey, ls, entryId) {
   const p = new URLSearchParams({ word, language: lang, voice: voiceKey });
   if (ls && ls !== 1.0) p.set('length_scale', ls);
+  if (entryId != null) p.set('entry_id', String(entryId));
   return '/anhoeren?' + p;
 }
 
@@ -147,7 +148,8 @@ function voiceCard(v) {
     const b = document.createElement('button');
     b.className = 'play';
     b.textContent = ex.word;
-    b.addEventListener('click', () => spiel(anhoerenUrl(ex.word, v.key, v.length_scale), b));
+    b.addEventListener('click', () => spiel(
+      anhoerenUrl(ex.word, v.key, v.length_scale, ex.entry_id), b));
     bRow.appendChild(b);
   }
   card.appendChild(bRow);

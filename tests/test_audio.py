@@ -179,6 +179,133 @@ def test_anhoeren_kann_gezielt_lexemgebundenes_audio_waehlen():
     assert r.content == b"RIFF-b"
 
 
+def test_anhoeren_nutzt_legacy_cache_ohne_lex_tag():
+    """Produktiver Altbestand heißt de-<form>-<voice>.wav ohne -l<lex>.
+    Ohne Fallback würde /anhoeren neu synthetisieren und 503 liefern."""
+    r = client.post(
+        "/word-forms/batch",
+        json={"forms": [{"word": "LegacyCacheAudio", "language": "de"}]},
+        headers=KEY,
+    )
+    assert r.status_code == 200, r.text
+    form = client.get(
+        "/word-forms", params={"language": "de", "prefix": "LegacyCacheAudio"}
+    ).json()[0]
+    conn = db.get_conn()
+    try:
+        cur = conn.execute(
+            "INSERT INTO lexemes (language, lemma, source)"
+            " VALUES ('de', 'LegacyCacheAudio', 'test')"
+        )
+        lex_id = cur.lastrowid
+        conn.execute(
+            "INSERT INTO readings (form_id, lexeme_id, source)"
+            " VALUES (?, ?, 'test')",
+            (form["form_id"], lex_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    legacy = _test_audio / f"de-{form['form_id']}-thorsten.wav"
+    legacy.write_bytes(b"RIFF-legacy")
+    r = client.get(
+        "/anhoeren",
+        params={"word": "LegacyCacheAudio", "language": "de",
+                "voice": "thorsten", "entry_id": lex_id},
+    )
+    assert r.status_code == 200
+    assert r.content == b"RIFF-legacy"
+    # Nachzug in reading_audio
+    conn = db.get_conn()
+    try:
+        row = conn.execute(
+            "SELECT a.filename, a.pronunciation_id FROM reading_audio a"
+            " JOIN readings r ON r.id = a.reading_id"
+            " WHERE r.form_id = ? AND r.lexeme_id = ? AND a.voice = ?",
+            (form["form_id"], lex_id, "thorsten"),
+        ).fetchone()
+        assert row is not None
+        assert row["filename"] == legacy.name
+        assert row["pronunciation_id"] == 0
+    finally:
+        conn.close()
+
+
+def test_anhoeren_waehlt_aussprachevariante():
+    r = client.post(
+        "/word-forms/batch",
+        json={"forms": [{"word": "PronAudio", "language": "de"}]},
+        headers=KEY,
+    )
+    assert r.status_code == 200, r.text
+    form = client.get(
+        "/word-forms", params={"language": "de", "prefix": "PronAudio"}
+    ).json()[0]
+    conn = db.get_conn()
+    try:
+        cur = conn.execute(
+            "INSERT INTO lexemes (language, lemma, source)"
+            " VALUES ('de', 'PronAudio', 'test')"
+        )
+        lex_id = cur.lastrowid
+        conn.execute(
+            "INSERT INTO readings (form_id, lexeme_id, source)"
+            " VALUES (?, ?, 'test')",
+            (form["form_id"], lex_id),
+        )
+        rid = conn.execute(
+            "SELECT id FROM readings WHERE form_id = ? AND lexeme_id = ?",
+            (form["form_id"], lex_id),
+        ).fetchone()["id"]
+        p1 = conn.execute(
+            "INSERT INTO pronunciations (reading_id, transcription, note, source)"
+            " VALUES (?, 'a', '', 'test')", (rid,),
+        ).lastrowid
+        p2 = conn.execute(
+            "INSERT INTO pronunciations (reading_id, transcription, note, source)"
+            " VALUES (?, 'b', '', 'test')", (rid,),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO reading_audio"
+            " (reading_id, pronunciation_id, voice, length_scale, filename)"
+            " VALUES (?, ?, 'thorsten', 1.0, 'de-pron-a.wav')",
+            (rid, p1),
+        )
+        conn.execute(
+            "INSERT INTO reading_audio"
+            " (reading_id, pronunciation_id, voice, length_scale, filename)"
+            " VALUES (?, ?, 'thorsten', 1.0, 'de-pron-b.wav')",
+            (rid, p2),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    (_test_audio / "de-pron-a.wav").write_bytes(b"RIFF-pa")
+    (_test_audio / "de-pron-b.wav").write_bytes(b"RIFF-pb")
+    r = client.get(
+        "/anhoeren",
+        params={"word": "PronAudio", "language": "de", "voice": "thorsten",
+                "entry_id": lex_id, "pronunciation_id": p2},
+    )
+    assert r.status_code == 200
+    assert r.content == b"RIFF-pb"
+    bad = client.get(
+        "/anhoeren",
+        params={"word": "PronAudio", "language": "de", "voice": "thorsten",
+                "entry_id": lex_id, "pronunciation_id": 999999},
+    )
+    assert bad.status_code == 404
+
+
+def test_stimmen_beispiele_tragen_entry_id():
+    data = client.get("/stimmen").json()
+    de = next(d for d in data if d["language"] == "de")
+    assert "beispiele" in de
+    for ex in de["beispiele"]:
+        assert "word" in ex
+        assert "entry_id" in ex
+
+
 def test_anhoeren_length_scale_validiert():
     wid = _eintrag("KatzeAudio", "de")
     r = client.get("/anhoeren",

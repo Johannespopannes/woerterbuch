@@ -381,16 +381,18 @@ def test_pronunciation_endpoint_haengt_variante_an_lesart():
         headers=KEY)
     assert r.status_code == 201, r.text
     eid = r.json()["id"]
-    r = client.post(
+    created = client.post(
         f"/entries/{eid}/pronunciations",
         json={"form_id": form["form_id"], "transcription": "aUs",
               "note": "IPA-Variante", "source": "test-pron"},
         headers=KEY)
-    assert r.status_code == 201, r.text
+    assert created.status_code == 201, created.text
+    assert created.json()["pronunciation_id"] > 0
     bundle = client.get(
         "/wortdaten", params={"word": "AusspracheVar", "language": "de"}
     ).json()
     prons = bundle["lexemes"][0]["readings"][0]["pronunciations"]
+    assert prons[0]["id"] == created.json()["pronunciation_id"]
     assert prons[0]["transcription"] == "aUs"
     assert prons[0]["note"] == "IPA-Variante"
 

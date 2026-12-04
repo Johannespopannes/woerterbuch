@@ -326,6 +326,30 @@ CREATE TABLE IF NOT EXISTS unassigned_legacy_records (
 CREATE INDEX IF NOT EXISTS idx_unassigned_legacy_type
 ON unassigned_legacy_records (record_type);
 """),
+    # Audio je (Lesart, Aussprachevariante, Sprecher). pronunciation_id=0
+    # = Lesart-Default ohne spezifische Variante. Alte Unique
+    # (reading_id, voice, length_scale) reicht dafür nicht.
+    ("v2_reading_audio_pronunciation", """
+CREATE TABLE IF NOT EXISTS reading_audio__pron (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reading_id INTEGER NOT NULL REFERENCES readings (id),
+    pronunciation_id INTEGER NOT NULL DEFAULT 0,
+    voice VARCHAR(64) NOT NULL,
+    length_scale REAL NOT NULL DEFAULT 1.0,
+    filename VARCHAR(512) NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (reading_id, pronunciation_id, voice, length_scale)
+);
+INSERT OR IGNORE INTO reading_audio__pron
+    (id, reading_id, pronunciation_id, voice, length_scale, filename, created_at)
+SELECT id, reading_id, 0, voice, length_scale, filename, created_at
+FROM reading_audio;
+DROP TABLE reading_audio;
+ALTER TABLE reading_audio__pron RENAME TO reading_audio;
+CREATE INDEX IF NOT EXISTS idx_reading_audio ON reading_audio (reading_id);
+CREATE INDEX IF NOT EXISTS idx_reading_audio_pron
+ON reading_audio (pronunciation_id);
+"""),
 ]
 
 

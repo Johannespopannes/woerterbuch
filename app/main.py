@@ -7,7 +7,8 @@ Datenmodell (drei Identitäten):
   Wortform  = Schreibweise (word_forms, keine Grammatik/Semantik)
   Lexem     = grammatische Identität (lexemes, eigene ID)
   Bedeutung = Definition/Beispiele/Bilder/Belege (meanings)
-  Lesart    = (form, lexeme) in readings; Audio je (Lesart, Sprecher)
+  Lesart    = (form, lexeme) in readings; Audio je
+              (Lesart, Aussprachevariante, Sprecher)
 
 Kompatibilität: Die öffentlichen Pfade der Pipeline (entries, senses,
 formen, grammatik, lookup, raten, anhoeren, ...) behalten Pfad und
@@ -616,16 +617,17 @@ def _reassign_form(conn, source_entry_id: int, form_id: int,
                 ),
             )
         for row in conn.execute(
-            "SELECT voice, length_scale, filename FROM reading_audio"
-            " WHERE reading_id = ? ORDER BY id",
+            "SELECT pronunciation_id, voice, length_scale, filename"
+            " FROM reading_audio WHERE reading_id = ? ORDER BY id",
             (source_reading_id,),
         ).fetchall():
             conn.execute(
                 "INSERT OR IGNORE INTO reading_audio"
-                " (reading_id, voice, length_scale, filename)"
-                " VALUES (?, ?, ?, ?)",
+                " (reading_id, pronunciation_id, voice, length_scale, filename)"
+                " VALUES (?, ?, ?, ?, ?)",
                 (
                     target_reading_id,
+                    row["pronunciation_id"] or 0,
                     row["voice"],
                     row["length_scale"],
                     row["filename"],
@@ -4744,7 +4746,7 @@ def add_pronunciation(entry_id: int, body: PronunciationIn,
         ).fetchone()
         if dup:
             raise HTTPException(409, "Aussprachevariante existiert bereits")
-        conn.execute(
+        cur = conn.execute(
             "INSERT INTO pronunciations (reading_id, transcription, note, source)"
             " VALUES (?, ?, ?, ?)",
             (
@@ -4760,6 +4762,7 @@ def add_pronunciation(entry_id: int, body: PronunciationIn,
             "entry_id": entry_id,
             "form_id": form["id"],
             "reading_id": reading["id"],
+            "pronunciation_id": cur.lastrowid,
             "transcription": body.transcription.strip(),
         }
     finally:
@@ -4887,15 +4890,20 @@ def _bundle_fuer_lexem(conn, form_row, lex_row) -> dict:
     readings = []
     if reading:
         rid = reading["id"]
-        prons = [{"transcription": p["transcription"], "note": p["note"]}
+        prons = [{"id": p["id"], "transcription": p["transcription"],
+                  "note": p["note"]}
                  for p in conn.execute(
-                     "SELECT transcription, note FROM pronunciations"
+                     "SELECT id, transcription, note FROM pronunciations"
                      " WHERE reading_id = ? ORDER BY id", (rid,)).fetchall()]
-        audio = [{"voice": a["voice"] or None, "length_scale": a["length_scale"],
+        audio = [{"pronunciation_id": a["pronunciation_id"] or 0,
+                  "voice": a["voice"] or None,
+                  "length_scale": a["length_scale"],
                   "filename": a["filename"]}
                  for a in conn.execute(
-                     "SELECT voice, length_scale, filename FROM reading_audio"
-                     " WHERE reading_id = ? ORDER BY voice, length_scale",
+                     "SELECT pronunciation_id, voice, length_scale, filename"
+                     " FROM reading_audio"
+                     " WHERE reading_id = ?"
+                     " ORDER BY pronunciation_id, voice, length_scale",
                      (rid,)).fetchall()]
         readings.append({"id": rid, "pronunciations": prons, "audio": audio})
     # Stimmbilanzen
@@ -5778,8 +5786,47 @@ def _lesart_fuer(conn, form_id: int, lexeme_id: int | None = None):
     ).fetchone()
 
 
+def _audio_pron_id(pronunciation_id: int | None) -> int:
+    """0 = Lesart-Default ohne spezifische Aussprachevariante."""
+    return int(pronunciation_id or 0)
+
+
+def _audio_dateiname(lang: str, form_id: int, lexeme_id: int | None,
+                     voice: str, ls_tag: str,
+                     pronunciation_id: int = 0) -> str:
+    """Kanonischer Cache-Name: Lesart (+ optionale Aussprache) + Sprecher."""
+    lex_tag = f"-l{lexeme_id}" if lexeme_id is not None else ""
+    pron_tag = f"-p{pronunciation_id}" if pronunciation_id else ""
+    return f"{lang}-{form_id}{lex_tag}{pron_tag}-{voice}{ls_tag}.wav"
+
+
+def _audio_legacy_kandidaten(lang: str, form_id: int, lexeme_id: int | None,
+                             voice: str, ls_tag: str,
+                             pronunciation_id: int,
+                             default_voice: str) -> list[str]:
+    """Altbestand ohne Lexem-/Aussprache-Tag mitnutzen (vorwaermen, ältere
+    Piper-Caches), damit vorhandene WAVs nicht erneut synthetisiert werden."""
+    names = [_audio_dateiname(lang, form_id, lexeme_id, voice, ls_tag,
+                              pronunciation_id)]
+    if pronunciation_id:
+        names.append(_audio_dateiname(lang, form_id, lexeme_id, voice, ls_tag, 0))
+    if lexeme_id is not None:
+        names.append(f"{lang}-{form_id}-{voice}{ls_tag}.wav")
+    if voice == default_voice and not ls_tag and not pronunciation_id:
+        names.append(f"{lang}-{form_id}.wav")
+    # Reihenfolge beibehalten, Duplikate streichen
+    seen: set[str] = set()
+    out: list[str] = []
+    for n in names:
+        if n not in seen:
+            seen.add(n)
+            out.append(n)
+    return out
+
+
 def _audio_als_db_zeile(conn, form_id: int, lexeme_id: int | None,
-                        voice: str, ls: float, default_voice: str):
+                        voice: str, ls: float, default_voice: str,
+                        pronunciation_id: int = 0):
     """Passende Audiodatei aus reading_audio (inkl. stimmenlosem
     Altbestand, voice='' = Default-Stimme)."""
     sql = (
@@ -5792,17 +5839,30 @@ def _audio_als_db_zeile(conn, form_id: int, lexeme_id: int | None,
         sql += " AND r.lexeme_id = ?"
         params.append(lexeme_id)
     sql += (
+        " AND a.pronunciation_id = ?"
         " AND (a.voice = ? OR (a.voice = '' AND ?))"
         " AND a.length_scale = ?"
         " ORDER BY (a.voice = '') LIMIT 1"
     )
-    params.extend([voice, 1 if voice == default_voice else 0, ls])
+    params.extend([
+        pronunciation_id,
+        voice,
+        1 if voice == default_voice else 0,
+        ls,
+    ])
     row = conn.execute(sql, params).fetchone()
-    return row["filename"] if row else None
+    if row:
+        return row["filename"]
+    # Fallback: Lesart-Default-Audio, wenn keine Varianten-Aufnahme existiert
+    if pronunciation_id:
+        return _audio_als_db_zeile(
+            conn, form_id, lexeme_id, voice, ls, default_voice, 0)
+    return None
 
 
 def _audio_dbschreiben(conn, form_id: int, lexeme_id: int | None,
-                       voice: str, ls: float, filename: str) -> None:
+                       voice: str, ls: float, filename: str,
+                       pronunciation_id: int = 0) -> None:
     """Synthese-Ergebnis als reading_audio-Zeile festhalten."""
     r = _lesart_fuer(conn, form_id, lexeme_id)
     if not r:
@@ -5811,17 +5871,34 @@ def _audio_dbschreiben(conn, form_id: int, lexeme_id: int | None,
             " VALUES (?, ?, 'synthesis')", (form_id, lexeme_id))
         r = _lesart_fuer(conn, form_id, lexeme_id)
     conn.execute(
-        "INSERT OR IGNORE INTO reading_audio (reading_id, voice,"
-        " length_scale, filename) VALUES (?, ?, ?, ?)",
-        (r["id"], voice, ls, filename))
+        "INSERT OR IGNORE INTO reading_audio (reading_id, pronunciation_id,"
+        " voice, length_scale, filename) VALUES (?, ?, ?, ?, ?)",
+        (r["id"], pronunciation_id, voice, ls, filename))
+
+
+def _aussprache_gehoert_zu_lesart(conn, pronunciation_id: int,
+                                  form_id: int,
+                                  lexeme_id: int | None) -> bool:
+    sql = (
+        "SELECT 1 FROM pronunciations p"
+        " JOIN readings r ON r.id = p.reading_id"
+        " WHERE p.id = ? AND r.form_id = ?"
+    )
+    params: list = [pronunciation_id, form_id]
+    if lexeme_id is not None:
+        sql += " AND r.lexeme_id = ?"
+        params.append(lexeme_id)
+    return conn.execute(sql, params).fetchone() is not None
 
 
 @app.get("/anhoeren")
 def anhoeren(word: str, language: str = "de", voice: str | None = None,
-             length_scale: float | None = None, entry_id: int | None = None):
-    """Wort aussprechen (Piper auf dem Pi). Gecacht pro Eintrag und
-    Sprecher: audio/<lang>-<id>-<voice>.wav — Synthese nur beim ersten
-    Aufruf. Unbekannte Wörter laufen als Test (eigener Cache-Namespace),
+             length_scale: float | None = None, entry_id: int | None = None,
+             pronunciation_id: int | None = None):
+    """Wort aussprechen (Piper auf dem Pi). Gecacht je Lesart, optionaler
+    Aussprachevariante und Sprecher. `entry_id` wählt das Lexem bei
+    mehreren Lesarten derselben Schreibweise; `pronunciation_id` die
+    Variante. Unbekannte Wörter laufen als Test (eigener Cache-Namespace),
     damit die Sprecher-Testseite freie Eingaben erlaubt."""
     lang = language.lower()
     if lang not in PIPER_VOICES:
@@ -5832,9 +5909,12 @@ def anhoeren(word: str, language: str = "de", voice: str | None = None,
     voice_key = _stimme_namen(lang, voice)
     if length_scale is not None and not 0.5 <= length_scale <= 2.0:
         raise HTTPException(400, "length_scale zwischen 0.5 und 2.0")
+    if pronunciation_id is not None and pronunciation_id < 0:
+        raise HTTPException(400, "pronunciation_id ungültig")
     wort = word.strip()
     if not ANHOEREN_RE.fullmatch(wort):
         raise HTTPException(400, "Ungültiges Wort")
+    pron_id = _audio_pron_id(pronunciation_id)
     conn = get_conn()
     try:
         row = conn.execute(
@@ -5863,12 +5943,19 @@ def anhoeren(word: str, language: str = "de", voice: str | None = None,
                     )
                 row = dict(row)
                 row["lex_id"] = entry_id
+            if pron_id:
+                if not _aussprache_gehoert_zu_lesart(
+                        conn, pron_id, row["id"], row["lex_id"]):
+                    raise HTTPException(
+                        404,
+                        f"Aussprache {pron_id} gehört nicht zu dieser Lesart",
+                    )
             voice_cfg = PIPER_VOICES[lang][voice_key]
             ls = voice_cfg["length_scale"] if length_scale is None \
                 else length_scale
-            db_file = _audio_als_db_zeile(conn, row["id"], row["lex_id"],
-                                          voice_key, ls,
-                                          _default_voice(lang))
+            db_file = _audio_als_db_zeile(
+                conn, row["id"], row["lex_id"], voice_key, ls,
+                _default_voice(lang), pron_id)
     finally:
         conn.close()
     voice = PIPER_VOICES[lang][voice_key]
@@ -5876,12 +5963,29 @@ def anhoeren(word: str, language: str = "de", voice: str | None = None,
     # Abweichendes Tempo bekommt eigenen Cache-Eintrag (Test-Einstellungen
     # verunreinigen nicht den Standard-Cache).
     ls_tag = "" if ls == voice["length_scale"] else f"-ls{ls:g}"
+    default_voice = _default_voice(lang)
     if row:
         if db_file and (AUDIO_DIR / db_file).is_file():
             return FileResponse(AUDIO_DIR / db_file, media_type="audio/wav",
                                 filename=f"{wort}.wav")
-        lex_tag = f"-l{row['lex_id']}" if row["lex_id"] is not None else ""
-        out = AUDIO_DIR / f"{lang}-{row['id']}{lex_tag}-{voice_key}{ls_tag}.wav"
+        candidates = _audio_legacy_kandidaten(
+            lang, row["id"], row["lex_id"], voice_key, ls_tag, pron_id,
+            default_voice)
+        for name in candidates:
+            path = AUDIO_DIR / name
+            if path.is_file():
+                # Altbestand in DB nachziehen, damit Folgeläufe lesarttreu sind
+                conn2 = get_conn()
+                try:
+                    _audio_dbschreiben(
+                        conn2, row["id"], row["lex_id"], voice_key, ls,
+                        path.name, pron_id)
+                    conn2.commit()
+                finally:
+                    conn2.close()
+                return FileResponse(path, media_type="audio/wav",
+                                    filename=f"{wort}.wav")
+        out = AUDIO_DIR / candidates[0]
         text = row["word"]
         lex_id = row["lex_id"]
         form_id = row["id"]
@@ -5897,7 +6001,7 @@ def anhoeren(word: str, language: str = "de", voice: str | None = None,
             conn2 = get_conn()
             try:
                 _audio_dbschreiben(conn2, form_id, lex_id, voice_key, ls,
-                                   out.name)
+                                   out.name, pron_id)
                 conn2.commit()
             finally:
                 conn2.close()
@@ -5962,13 +6066,18 @@ def stimmen():
             bilanz = {r["voice"]: {"gut": r["gut"] or 0, "nicht": r["nicht"] or 0}
                       for r in rows}
             examples = [
-                {"word": r["word"], "image": r["image"]}
+                {"word": r["word"], "image": r["image"],
+                 "entry_id": r["entry_id"]}
                 for r in conn.execute(
                     "SELECT w.word,"
+                    " (SELECT r2.lexeme_id FROM readings r2"
+                    "  JOIN lexemes l2 ON l2.id = r2.lexeme_id"
+                    "  WHERE r2.form_id = w.id AND l2.status <> 'candidate'"
+                    "  ORDER BY r2.id LIMIT 1) AS entry_id,"
                     " (SELECT filename FROM lexeme_images li"
-                    "  JOIN readings r2 ON r2.lexeme_id = li.lexeme_id"
-                    "  WHERE r2.form_id = w.id AND li.is_main = 1"
-                    "  ORDER BY r2.id LIMIT 1) AS image"
+                    "  JOIN readings r3 ON r3.lexeme_id = li.lexeme_id"
+                    "  WHERE r3.form_id = w.id AND li.is_main = 1"
+                    "  ORDER BY r3.id LIMIT 1) AS image"
                     " FROM word_forms w WHERE w.language = ?"
                     " ORDER BY w.id LIMIT 4", (lang,)).fetchall()
             ]
@@ -6001,36 +6110,55 @@ _vorwaermen_state: dict[str, str] = {}
 
 def _vorwaermen_job(lang: str, voice: str | None) -> None:
     """Hintergrund: fehlende Audiodateien für Sprache (alle Stimmen oder
-    eine) nachgenerieren. Fehlende Datei = offene Aufgabe: abgebrochene
-    Läufe lassen sich jederzeit fortsetzen."""
+    eine) nachgenerieren. Pro Lesart (Form×Lexem), kanonischer Dateiname.
+    Fehlende Datei = offene Aufgabe: abgebrochene Läufe lassen sich
+    jederzeit fortsetzen. Vorhandener Altbestand ohne Lexem-Tag gilt als
+    erledigt und wird in reading_audio nachgezogen."""
     voices = [voice] if voice else list(PIPER_VOICES[lang])
     try:
         conn = get_conn()
         try:
             rows = conn.execute(
-                "SELECT w.id, w.word,"
-                " (SELECT r.lexeme_id FROM readings r"
-                "  JOIN lexemes l ON l.id = r.lexeme_id"
-                "  WHERE r.form_id = w.id AND l.status <> 'candidate'"
-                "  ORDER BY r.id LIMIT 1) AS lex_id"
-                " FROM word_forms w WHERE w.language = ?",
+                "SELECT w.id AS form_id, w.word, r.lexeme_id AS lex_id"
+                " FROM word_forms w"
+                " JOIN readings r ON r.form_id = w.id"
+                " JOIN lexemes l ON l.id = r.lexeme_id"
+                " WHERE w.language = ? AND l.status <> 'candidate'"
+                " ORDER BY w.id, r.id",
                 (lang,)).fetchall()
         finally:
             conn.close()
+        default_voice = _default_voice(lang)
         for vkey in voices:
             v = PIPER_VOICES[lang][vkey]
-            ls_tag = "" if v["length_scale"] == 1.0 else \
-                f"-ls{v['length_scale']:g}"
+            ls = v["length_scale"]
+            ls_tag = "" if ls == 1.0 else f"-ls{ls:g}"
             for row in rows:
-                out = AUDIO_DIR / f"{lang}-{row['id']}-{vkey}{ls_tag}.wav"
-                if out.is_file():
+                candidates = _audio_legacy_kandidaten(
+                    lang, row["form_id"], row["lex_id"], vkey, ls_tag, 0,
+                    default_voice)
+                existing = next(
+                    (AUDIO_DIR / n for n in candidates
+                     if (AUDIO_DIR / n).is_file()),
+                    None)
+                if existing is not None:
+                    conn2 = get_conn()
+                    try:
+                        _audio_dbschreiben(
+                            conn2, row["form_id"], row["lex_id"], vkey, ls,
+                            existing.name, 0)
+                        conn2.commit()
+                    finally:
+                        conn2.close()
                     continue
+                out = AUDIO_DIR / candidates[0]
                 try:
                     _synth_wort(row["word"], lang, vkey, out)
                     conn2 = get_conn()
                     try:
-                        _audio_dbschreiben(conn2, row["id"], row["lex_id"],
-                                           vkey, v["length_scale"], out.name)
+                        _audio_dbschreiben(
+                            conn2, row["form_id"], row["lex_id"], vkey, ls,
+                            out.name, 0)
                         conn2.commit()
                     finally:
                         conn2.close()
