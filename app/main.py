@@ -349,8 +349,30 @@ class LexemeSplitIn(BaseModel):
     sense_ids: list[int] = Field(default_factory=list)
     lemma: str | None = Field(default=None, max_length=100)
     word_class: str = Field(default="", max_length=50)
+    # none | related | selected | all_copy
+    asset_mode: str = Field(default="related", max_length=16)
+    image_filenames: list[str] = Field(default_factory=list)
+    source_link_kinds: list[str] = Field(default_factory=list)
+    example_ids: list[int] = Field(default_factory=list)
+    include_defs: bool = False
     reason: str = Field(default="", max_length=300)
     source: str = Field(default="lexeme-split", max_length=50)
+
+
+class LexemeAssetCopyIn(BaseModel):
+    """Eintragsweite Assets gezielt und verlustfrei zum Ziel kopieren."""
+    target_entry_id: int
+    image_filenames: list[str] = Field(default_factory=list)
+    source_link_kinds: list[str] = Field(default_factory=list)
+    example_ids: list[int] = Field(default_factory=list)
+    include_defs: bool = False
+    reason: str = Field(default="", max_length=300)
+    source: str = Field(default="asset-copy", max_length=50)
+
+
+class LexemeSplitUndoIn(BaseModel):
+    reason: str = Field(default="", max_length=300)
+    source: str = Field(default="split-undo", max_length=50)
 
 
 class DefinitionIn(BaseModel):
@@ -662,12 +684,61 @@ def _reassign_meaning(conn, sense_id: int, target_entry_id: int,
     return sense_id
 
 
-def _transfer_lexeme_assets(conn, source_id: int, target_id: int,
-                            transfer_source: str) -> dict:
+def _collect_related_split_assets(conn, source_id: int, form_ids: list[int],
+                                  sense_ids: list[int]) -> dict:
+    """Zu den ausgelagerten Formen/Sinnen passende eintragsweite Assets finden."""
+    image_filenames: list[str] = []
+    if sense_ids:
+        marks = ",".join("?" for _ in sense_ids)
+        for row in conn.execute(
+            f"SELECT DISTINCT mi.filename FROM meaning_images mi"
+            f" WHERE mi.meaning_id IN ({marks}) ORDER BY mi.filename",
+            sense_ids,
+        ).fetchall():
+            image_filenames.append(row["filename"])
+        # Eintragsbilder, die denselben Dateinamen tragen, mitnehmen.
+    example_ids: list[int] = []
+    if form_ids:
+        marks = ",".join("?" for _ in form_ids)
+        for row in conn.execute(
+            f"SELECT id FROM lexeme_examples"
+            f" WHERE lexeme_id = ? AND form_id IN ({marks}) ORDER BY id",
+            [source_id, *form_ids],
+        ).fetchall():
+            example_ids.append(row["id"])
+    source_link_kinds = [
+        r["kind"] for r in conn.execute(
+            "SELECT kind FROM source_links WHERE lexeme_id = ? ORDER BY kind",
+            (source_id,),
+        ).fetchall()
+    ]
+    return {
+        "image_filenames": image_filenames,
+        "example_ids": example_ids,
+        "source_link_kinds": source_link_kinds,
+    }
+
+
+def _transfer_lexeme_assets(
+    conn,
+    source_id: int,
+    target_id: int,
+    transfer_source: str,
+    *,
+    image_filenames: list[str] | None = None,
+    source_link_kinds: list[str] | None = None,
+    example_ids: list[int] | None = None,
+    copy_defs: bool = True,
+    include_images: bool = True,
+    include_examples: bool = True,
+    include_source_links: bool = True,
+    include_lexeme_ratings: bool = True,
+    move_ratings: bool = True,
+) -> dict:
     """Eintragsweite Belege/Medien/Bewertungen zum Ziel übernehmen.
 
-    Quellzeilen bleiben als Spur erhalten, soweit UNIQUE das zulässt;
-    sonst werden sie umgehängt statt gelöscht.
+    Standard: Quellzeilen bleiben erhalten (Kopie). Ratings können bei
+    vollständigem Merge umgehängt werden (`move_ratings=True`).
     """
     moved = {
         "defs_copied": 0,
@@ -677,93 +748,165 @@ def _transfer_lexeme_assets(conn, source_id: int, target_id: int,
         "source_links_copied": 0,
         "source_links_kept_on_source": 0,
         "ratings_moved": 0,
+        "ratings_copied": 0,
         "lexeme_ratings_copied": 0,
+        "image_filenames": [],
+        "example_ids": [],
+        "source_link_kinds": [],
     }
-    for row in conn.execute(
-        "SELECT lang, text, source FROM lexeme_defs WHERE lexeme_id = ?",
-        (source_id,),
-    ).fetchall():
-        existing = conn.execute(
-            "SELECT id FROM lexeme_defs WHERE lexeme_id = ? AND lang = ?",
-            (target_id, row["lang"]),
-        ).fetchone()
-        if existing:
-            moved["defs_kept_on_source"] += 1
-            continue
-        conn.execute(
-            "INSERT INTO lexeme_defs (lexeme_id, lang, text, source)"
-            " VALUES (?, ?, ?, ?)",
-            (target_id, row["lang"], row["text"], row["source"] or transfer_source),
+    if copy_defs:
+        for row in conn.execute(
+            "SELECT lang, text, source FROM lexeme_defs WHERE lexeme_id = ?",
+            (source_id,),
+        ).fetchall():
+            existing = conn.execute(
+                "SELECT id FROM lexeme_defs WHERE lexeme_id = ? AND lang = ?",
+                (target_id, row["lang"]),
+            ).fetchone()
+            if existing:
+                moved["defs_kept_on_source"] += 1
+                continue
+            conn.execute(
+                "INSERT INTO lexeme_defs (lexeme_id, lang, text, source)"
+                " VALUES (?, ?, ?, ?)",
+                (
+                    target_id,
+                    row["lang"],
+                    row["text"],
+                    row["source"] or transfer_source,
+                ),
+            )
+            moved["defs_copied"] += 1
+    copied_images: list[str] = []
+    if include_images:
+        rows = conn.execute(
+            "SELECT filename, is_main FROM lexeme_images WHERE lexeme_id = ?"
+            " ORDER BY id",
+            (source_id,),
+        ).fetchall()
+        wanted = None if image_filenames is None else set(image_filenames)
+        for row in rows:
+            if wanted is not None and row["filename"] not in wanted:
+                continue
+            before = conn.execute(
+                "SELECT id FROM lexeme_images"
+                " WHERE lexeme_id = ? AND filename = ?",
+                (target_id, row["filename"]),
+            ).fetchone()
+            conn.execute(
+                "INSERT OR IGNORE INTO lexeme_images"
+                " (lexeme_id, filename, is_main) VALUES (?, ?, ?)",
+                (target_id, row["filename"], 0),
+            )
+            if not before:
+                moved["images_copied"] += 1
+            copied_images.append(row["filename"])
+            if row["is_main"] and not _main_image(conn, target_id):
+                _set_main_image(conn, target_id, row["filename"])
+        moved["image_filenames"] = copied_images
+    if include_examples:
+        if example_ids is None:
+            rows = conn.execute(
+                "SELECT id, form_id, text, source FROM lexeme_examples"
+                " WHERE lexeme_id = ? ORDER BY id",
+                (source_id,),
+            ).fetchall()
+        elif example_ids:
+            marks = ",".join("?" for _ in example_ids)
+            rows = conn.execute(
+                f"SELECT id, form_id, text, source FROM lexeme_examples"
+                f" WHERE lexeme_id = ? AND id IN ({marks}) ORDER BY id",
+                [source_id, *example_ids],
+            ).fetchall()
+        else:
+            rows = []
+        for row in rows:
+            conn.execute(
+                "INSERT INTO lexeme_examples (lexeme_id, form_id, text, source)"
+                " VALUES (?, ?, ?, ?)",
+                (
+                    target_id,
+                    row["form_id"],
+                    row["text"],
+                    row["source"] or transfer_source,
+                ),
+            )
+            moved["examples_copied"] += 1
+            moved["example_ids"].append(row["id"])
+    if include_source_links:
+        rows = conn.execute(
+            "SELECT kind, url FROM source_links WHERE lexeme_id = ?"
+            " ORDER BY kind",
+            (source_id,),
+        ).fetchall()
+        wanted_kinds = None if source_link_kinds is None else set(
+            k.strip().lower() for k in source_link_kinds
         )
-        moved["defs_copied"] += 1
-    for row in conn.execute(
-        "SELECT filename, is_main FROM lexeme_images WHERE lexeme_id = ?",
-        (source_id,),
-    ).fetchall():
-        before = conn.execute(
-            "SELECT id FROM lexeme_images WHERE lexeme_id = ? AND filename = ?",
-            (target_id, row["filename"]),
-        ).fetchone()
-        conn.execute(
-            "INSERT OR IGNORE INTO lexeme_images (lexeme_id, filename, is_main)"
-            " VALUES (?, ?, ?)",
-            (target_id, row["filename"], 0),
+        for row in rows:
+            if wanted_kinds is not None and row["kind"] not in wanted_kinds:
+                continue
+            existing = conn.execute(
+                "SELECT id FROM source_links"
+                " WHERE lexeme_id = ? AND kind = ?",
+                (target_id, row["kind"]),
+            ).fetchone()
+            if existing:
+                moved["source_links_kept_on_source"] += 1
+                continue
+            conn.execute(
+                "INSERT INTO source_links (lexeme_id, kind, url)"
+                " VALUES (?, ?, ?)",
+                (target_id, row["kind"], row["url"]),
+            )
+            moved["source_links_copied"] += 1
+            moved["source_link_kinds"].append(row["kind"])
+    if move_ratings:
+        cur = conn.execute(
+            "UPDATE ratings SET lexeme_id = ? WHERE lexeme_id = ?",
+            (target_id, source_id),
         )
-        if not before:
-            moved["images_copied"] += 1
-        if row["is_main"] and not _main_image(conn, target_id):
-            _set_main_image(conn, target_id, row["filename"])
-    for row in conn.execute(
-        "SELECT form_id, text, source FROM lexeme_examples WHERE lexeme_id = ?",
-        (source_id,),
-    ).fetchall():
+        moved["ratings_moved"] = cur.rowcount or 0
         conn.execute(
-            "INSERT INTO lexeme_examples (lexeme_id, form_id, text, source)"
-            " VALUES (?, ?, ?, ?)",
-            (target_id, row["form_id"], row["text"], row["source"] or transfer_source),
+            "UPDATE rating_nonces SET lexeme_id = ? WHERE lexeme_id = ?",
+            (target_id, source_id),
         )
-        moved["examples_copied"] += 1
-    for row in conn.execute(
-        "SELECT kind, url FROM source_links WHERE lexeme_id = ?",
-        (source_id,),
-    ).fetchall():
-        existing = conn.execute(
-            "SELECT id FROM source_links WHERE lexeme_id = ? AND kind = ?",
-            (target_id, row["kind"]),
-        ).fetchone()
-        if existing:
-            moved["source_links_kept_on_source"] += 1
-            continue
-        conn.execute(
-            "INSERT INTO source_links (lexeme_id, kind, url) VALUES (?, ?, ?)",
-            (target_id, row["kind"], row["url"]),
-        )
-        moved["source_links_copied"] += 1
-    cur = conn.execute(
-        "UPDATE ratings SET lexeme_id = ? WHERE lexeme_id = ?",
-        (target_id, source_id),
-    )
-    moved["ratings_moved"] = cur.rowcount or 0
-    for row in conn.execute(
-        "SELECT kind FROM lexeme_ratings WHERE lexeme_id = ?",
-        (source_id,),
-    ).fetchall():
-        exists = conn.execute(
-            "SELECT 1 FROM lexeme_ratings WHERE lexeme_id = ? AND kind = ?"
-            " LIMIT 1",
-            (target_id, row["kind"]),
-        ).fetchone()
-        if exists:
-            continue
-        conn.execute(
-            "INSERT INTO lexeme_ratings (lexeme_id, kind) VALUES (?, ?)",
-            (target_id, row["kind"]),
-        )
-        moved["lexeme_ratings_copied"] += 1
-    conn.execute(
-        "UPDATE rating_nonces SET lexeme_id = ? WHERE lexeme_id = ?",
-        (target_id, source_id),
-    )
+    elif copied_images:
+        for filename in copied_images:
+            for row in conn.execute(
+                "SELECT understood, image, kind, session_id FROM ratings"
+                " WHERE lexeme_id = ? AND image = ? ORDER BY id",
+                (source_id, filename),
+            ).fetchall():
+                conn.execute(
+                    "INSERT INTO ratings"
+                    " (lexeme_id, understood, image, kind, session_id)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (
+                        target_id,
+                        row["understood"],
+                        row["image"],
+                        row["kind"],
+                        row["session_id"],
+                    ),
+                )
+                moved["ratings_copied"] += 1
+    if include_lexeme_ratings:
+        for row in conn.execute(
+            "SELECT kind FROM lexeme_ratings WHERE lexeme_id = ?",
+            (source_id,),
+        ).fetchall():
+            exists = conn.execute(
+                "SELECT 1 FROM lexeme_ratings"
+                " WHERE lexeme_id = ? AND kind = ? LIMIT 1",
+                (target_id, row["kind"]),
+            ).fetchone()
+            if exists:
+                continue
+            conn.execute(
+                "INSERT INTO lexeme_ratings (lexeme_id, kind) VALUES (?, ?)",
+                (target_id, row["kind"]),
+            )
+            moved["lexeme_ratings_copied"] += 1
     return moved
 
 
@@ -1327,6 +1470,10 @@ def merge_lexemes(entry_id: int, body: LexemeMergeIn,
             )
         if source_lex["status"] == "merged":
             raise HTTPException(409, "Quell-Lexem ist bereits zusammengeführt")
+        if target_lex["status"] == "merged":
+            raise HTTPException(
+                409, "Ziel-Lexem ist zusammengeführt und nicht beschreibbar"
+            )
         form_ids = [
             r["form_id"] for r in conn.execute(
                 "SELECT form_id FROM readings WHERE lexeme_id = ? ORDER BY id",
@@ -1443,12 +1590,19 @@ def split_lexeme(entry_id: int, body: LexemeSplitIn,
     """Ausgewählte Formen/Bedeutungen in ein neues Lexem auslagern.
 
     Das Ausgangs-Lexem bleibt erhalten; die neue Spur verweist aufeinander.
+    Eintragsweite Assets können related/selected/all_copy mitwandern
+    (Kopie, kein stilles Löschen).
     """
     form_ids = sorted({int(x) for x in body.form_ids})
     sense_ids = sorted({int(x) for x in body.sense_ids})
     if not form_ids and not sense_ids:
         raise HTTPException(
             400, "Mindestens form_ids oder sense_ids sind erforderlich"
+        )
+    asset_mode = (body.asset_mode or "related").strip().lower()
+    if asset_mode not in ("none", "related", "selected", "all_copy"):
+        raise HTTPException(
+            400, "asset_mode muss none|related|selected|all_copy sein"
         )
     conn = get_conn()
     try:
@@ -1463,6 +1617,23 @@ def split_lexeme(entry_id: int, body: LexemeSplitIn,
             raise HTTPException(
                 409, "Zusammengeführte Lexeme können nicht gesplittet werden"
             )
+        remaining_forms = conn.execute(
+            "SELECT COUNT(*) AS n FROM readings WHERE lexeme_id = ?",
+            (entry_id,),
+        ).fetchone()["n"]
+        if form_ids and remaining_forms <= len(form_ids):
+            remaining_senses = conn.execute(
+                "SELECT COUNT(*) AS n FROM meanings"
+                " WHERE lexeme_id = ? AND status <> 'rejected'",
+                (entry_id,),
+            ).fetchone()["n"]
+            keep_senses = remaining_senses - len(sense_ids)
+            if keep_senses <= 0 and remaining_forms == len(form_ids):
+                raise HTTPException(
+                    409,
+                    "Split würde das Ausgangs-Lexem vollständig leeren;"
+                    " mindestens eine Form oder Bedeutung muss bleiben",
+                )
         for form_id in form_ids:
             linked = conn.execute(
                 "SELECT 1 FROM readings WHERE form_id = ? AND lexeme_id = ?",
@@ -1503,6 +1674,90 @@ def split_lexeme(entry_id: int, body: LexemeSplitIn,
             )
         for sense_id in sense_ids:
             _reassign_meaning(conn, sense_id, new_id, body.source)
+        assets = {
+            "defs_copied": 0,
+            "defs_kept_on_source": 0,
+            "images_copied": 0,
+            "examples_copied": 0,
+            "source_links_copied": 0,
+            "source_links_kept_on_source": 0,
+            "ratings_moved": 0,
+            "ratings_copied": 0,
+            "lexeme_ratings_copied": 0,
+            "image_filenames": [],
+            "example_ids": [],
+            "source_link_kinds": [],
+            "mode": asset_mode,
+        }
+        if asset_mode != "none":
+            if asset_mode == "all_copy":
+                assets = _transfer_lexeme_assets(
+                    conn, entry_id, new_id, body.source,
+                    copy_defs=True,
+                    move_ratings=False,
+                    include_lexeme_ratings=True,
+                )
+            elif asset_mode == "selected":
+                assets = _transfer_lexeme_assets(
+                    conn, entry_id, new_id, body.source,
+                    image_filenames=list(body.image_filenames) or [],
+                    source_link_kinds=[
+                        k.strip().lower() for k in body.source_link_kinds
+                    ],
+                    example_ids=[int(x) for x in body.example_ids],
+                    copy_defs=body.include_defs,
+                    include_images=bool(body.image_filenames),
+                    include_examples=bool(body.example_ids),
+                    include_source_links=bool(body.source_link_kinds),
+                    include_lexeme_ratings=False,
+                    move_ratings=False,
+                )
+            else:  # related
+                related = _collect_related_split_assets(
+                    conn, entry_id, form_ids, sense_ids
+                )
+                # Explizite Listen ergänzen die Auto-Auswahl.
+                images = sorted(set(
+                    related["image_filenames"] + list(body.image_filenames)
+                ))
+                examples = sorted(set(
+                    related["example_ids"] + [int(x) for x in body.example_ids]
+                ))
+                kinds = sorted(set(
+                    related["source_link_kinds"] + [
+                        k.strip().lower() for k in body.source_link_kinds
+                    ]
+                ))
+                assets = _transfer_lexeme_assets(
+                    conn, entry_id, new_id, body.source,
+                    image_filenames=images,
+                    source_link_kinds=kinds,
+                    example_ids=examples,
+                    copy_defs=body.include_defs,
+                    include_images=bool(images),
+                    include_examples=bool(examples),
+                    include_source_links=bool(kinds),
+                    include_lexeme_ratings=False,
+                    move_ratings=False,
+                )
+                # Sinnbilder ohne bisherige Lexem-Bildzeile trotzdem am Ziel
+                # nachziehbar machen (Kopie, Quelle bleibt unberührt).
+                for filename in images:
+                    before = conn.execute(
+                        "SELECT 1 FROM lexeme_images"
+                        " WHERE lexeme_id = ? AND filename = ?",
+                        (new_id, filename),
+                    ).fetchone()
+                    conn.execute(
+                        "INSERT OR IGNORE INTO lexeme_images"
+                        " (lexeme_id, filename, is_main) VALUES (?, ?, 0)",
+                        (new_id, filename),
+                    )
+                    if not before:
+                        assets["images_copied"] += 1
+                        if filename not in assets["image_filenames"]:
+                            assets["image_filenames"].append(filename)
+            assets["mode"] = asset_mode
         stamp = now_str(0)
         reason = body.reason or "Lexem aufgeteilt"
         source_history = _attrs(source_lex).get("split_history") or []
@@ -1515,6 +1770,8 @@ def split_lexeme(entry_id: int, body: LexemeSplitIn,
             "source": body.source,
             "moved_form_ids": form_ids,
             "moved_sense_ids": sense_ids,
+            "assets": assets,
+            "undone": False,
         })
         split_into = _attrs(source_lex).get("split_into") or []
         if not isinstance(split_into, list):
@@ -1539,6 +1796,7 @@ def split_lexeme(entry_id: int, body: LexemeSplitIn,
                 "split_source": body.source,
                 "moved_form_ids": form_ids,
                 "moved_sense_ids": sense_ids,
+                "split_assets": assets,
             },
         )
         _mark_lexemes_for_review(
@@ -1556,7 +1814,257 @@ def split_lexeme(entry_id: int, body: LexemeSplitIn,
             "moved_form_ids": form_ids,
             "moved_sense_ids": sense_ids,
             "moved_readings": moved_readings,
+            "assets": assets,
             "status": "provisional",
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/entries/{entry_id}/assets/copy", status_code=202)
+def copy_lexeme_assets(entry_id: int, body: LexemeAssetCopyIn,
+                       _=Depends(require_api_key)):
+    """Eintragsweite Assets gezielt und verlustfrei zum Ziel kopieren."""
+    if (
+        not body.image_filenames
+        and not body.source_link_kinds
+        and not body.example_ids
+        and not body.include_defs
+    ):
+        raise HTTPException(
+            400,
+            "Mindestens image_filenames, source_link_kinds, example_ids"
+            " oder include_defs ist erforderlich",
+        )
+    conn = get_conn()
+    try:
+        source_lex = conn.execute(
+            "SELECT id, language, status FROM lexemes WHERE id = ?",
+            (entry_id,),
+        ).fetchone()
+        if not source_lex:
+            raise HTTPException(404, f"Eintrag {entry_id} nicht gefunden")
+        target_lex = conn.execute(
+            "SELECT id, language, status FROM lexemes WHERE id = ?",
+            (body.target_entry_id,),
+        ).fetchone()
+        if not target_lex:
+            raise HTTPException(
+                404, f"Zieleintrag {body.target_entry_id} nicht gefunden"
+            )
+        if target_lex["id"] == entry_id:
+            raise HTTPException(409, "Quell- und Zieleintrag sind identisch")
+        if target_lex["language"] != source_lex["language"]:
+            raise HTTPException(
+                409, "Assets nur innerhalb derselben Sprache kopieren"
+            )
+        if target_lex["status"] == "merged":
+            raise HTTPException(
+                409, "Ziel-Lexem ist zusammengeführt und nicht beschreibbar"
+            )
+        assets = _transfer_lexeme_assets(
+            conn,
+            entry_id,
+            body.target_entry_id,
+            body.source,
+            image_filenames=list(body.image_filenames) or [],
+            source_link_kinds=[
+                k.strip().lower() for k in body.source_link_kinds
+            ],
+            example_ids=[int(x) for x in body.example_ids],
+            copy_defs=body.include_defs,
+            include_images=bool(body.image_filenames),
+            include_examples=bool(body.example_ids),
+            include_source_links=bool(body.source_link_kinds),
+            include_lexeme_ratings=False,
+            move_ratings=False,
+        )
+        reason = body.reason or "Assets gezielt kopiert"
+        stamp = now_str(0)
+        for lex_id, peer in (
+            (entry_id, body.target_entry_id),
+            (body.target_entry_id, entry_id),
+        ):
+            row = conn.execute(
+                "SELECT attrs FROM lexemes WHERE id = ?", (lex_id,)
+            ).fetchone()
+            attrs = _attrs(row)
+            history = attrs.get("asset_copy_history") or []
+            if not isinstance(history, list):
+                history = []
+            history.append({
+                "at": stamp,
+                "peer": peer,
+                "direction": "from" if lex_id == body.target_entry_id else "to",
+                "reason": reason,
+                "source": body.source,
+                "assets": assets,
+            })
+            _patch_lexeme_attrs(
+                conn, lex_id, {"asset_copy_history": history}
+            )
+        _mark_lexemes_for_review(
+            conn,
+            [entry_id, body.target_entry_id],
+            reason,
+            body.source,
+        )
+        conn.commit()
+        return {
+            "ok": True,
+            "entry_id": entry_id,
+            "target_entry_id": body.target_entry_id,
+            "assets": assets,
+            "status": "provisional",
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/entries/{entry_id}/split/undo", status_code=202)
+def undo_lexeme_split(entry_id: int, body: LexemeSplitUndoIn,
+                      _=Depends(require_api_key)):
+    """Split rückgängig machen: Kind-Lexem verlustfrei zurückführen.
+
+    Nur möglich, solange das Kind noch `split_from` auf den Eltern zeigt und
+    selbst nicht bereits zusammengeführt wurde.
+    """
+    conn = get_conn()
+    try:
+        child = conn.execute(
+            "SELECT id, language, status, attrs FROM lexemes WHERE id = ?",
+            (entry_id,),
+        ).fetchone()
+        if not child:
+            raise HTTPException(404, f"Eintrag {entry_id} nicht gefunden")
+        if child["status"] == "merged":
+            raise HTTPException(
+                409, "Zusammengeführtes Lexem kann nicht per Split-Undo"
+                " zurückgeführt werden"
+            )
+        attrs = _attrs(child)
+        parent_id = attrs.get("split_from")
+        if not parent_id:
+            raise HTTPException(
+                409, "Kein Split-Ursprung (split_from) am Lexem hinterlegt"
+            )
+        parent = conn.execute(
+            "SELECT id, language, status, attrs FROM lexemes WHERE id = ?",
+            (parent_id,),
+        ).fetchone()
+        if not parent:
+            raise HTTPException(404, f"Ursprungs-Lexem {parent_id} fehlt")
+        if parent["status"] == "merged":
+            raise HTTPException(
+                409, "Ursprungs-Lexem ist zusammengeführt; Undo nicht möglich"
+            )
+        parent_attrs = _attrs(parent)
+        split_into = parent_attrs.get("split_into") or []
+        if entry_id not in (split_into if isinstance(split_into, list) else []):
+            raise HTTPException(
+                409, "Ursprungs-Lexem kennt dieses Kind nicht in split_into"
+            )
+        if attrs.get("split_undone"):
+            raise HTTPException(409, "Split wurde bereits rückgängig gemacht")
+        form_ids = [
+            r["form_id"] for r in conn.execute(
+                "SELECT form_id FROM readings WHERE lexeme_id = ? ORDER BY id",
+                (entry_id,),
+            ).fetchall()
+        ]
+        sense_ids = [
+            r["id"] for r in conn.execute(
+                "SELECT id FROM meanings WHERE lexeme_id = ? ORDER BY id",
+                (entry_id,),
+            ).fetchall()
+        ]
+        moved_readings = []
+        for form_id in form_ids:
+            reading_id = _reassign_form(
+                conn, entry_id, form_id, parent_id, body.source
+            )
+            moved_readings.append(
+                {"form_id": form_id, "target_reading_id": reading_id}
+            )
+        for sense_id in sense_ids:
+            _reassign_meaning(conn, sense_id, parent_id, body.source)
+        assets = _transfer_lexeme_assets(
+            conn, entry_id, parent_id, body.source,
+            move_ratings=False,
+            copy_defs=True,
+        )
+        stamp = now_str(0)
+        reason = body.reason or "Split rückgängig gemacht"
+        # Kind als merged-Spur erhalten.
+        child_history = attrs.get("split_history") or []
+        if not isinstance(child_history, list):
+            child_history = []
+        child_history.append({
+            "at": stamp,
+            "undo_into": parent_id,
+            "reason": reason,
+            "source": body.source,
+            "moved_form_ids": form_ids,
+            "moved_sense_ids": sense_ids,
+            "assets": assets,
+        })
+        _patch_lexeme_attrs(
+            conn,
+            entry_id,
+            {
+                "split_undone": True,
+                "split_undone_at": stamp,
+                "split_undone_into": parent_id,
+                "split_history": child_history,
+                "merged_into": parent_id,
+                "merged_at": stamp,
+                "merged_reason": reason,
+                "merged_source": body.source,
+            },
+            status="merged",
+        )
+        parent_history = parent_attrs.get("split_history") or []
+        if not isinstance(parent_history, list):
+            parent_history = []
+        for item in parent_history:
+            if isinstance(item, dict) and item.get("into") == entry_id:
+                item["undone"] = True
+                item["undone_at"] = stamp
+        parent_history.append({
+            "at": stamp,
+            "undo_from": entry_id,
+            "reason": reason,
+            "source": body.source,
+            "moved_form_ids": form_ids,
+            "moved_sense_ids": sense_ids,
+            "assets": assets,
+        })
+        new_split_into = [x for x in split_into if x != entry_id]
+        _patch_lexeme_attrs(
+            conn,
+            parent_id,
+            {
+                "split_into": new_split_into,
+                "split_history": parent_history,
+            },
+        )
+        _mark_lexemes_for_review(
+            conn, [parent_id], reason, body.source, form_ids
+        )
+        _mark_lexemes_for_review(
+            conn, [entry_id], reason, body.source, form_ids, force_status=None
+        )
+        conn.commit()
+        return {
+            "ok": True,
+            "entry_id": entry_id,
+            "restored_entry_id": parent_id,
+            "moved_form_ids": form_ids,
+            "moved_sense_ids": sense_ids,
+            "moved_readings": moved_readings,
+            "assets": assets,
+            "source_status": "merged",
+            "target_status": "provisional",
         }
     finally:
         conn.close()
@@ -1593,8 +2101,120 @@ def lexemes_merge_trace_queue(
             item["merged_form_ids"] = attrs.get("merged_form_ids") or []
             item["merged_sense_ids"] = attrs.get("merged_sense_ids") or []
             item["merge_history"] = attrs.get("merge_history") or []
+            item["split_undone"] = bool(attrs.get("split_undone"))
             item.pop("attrs", None)
             out.append(item)
+        return {"rows": out}
+    finally:
+        conn.close()
+
+
+@app.get("/lexemes/split-candidate-queue")
+def lexemes_split_candidate_queue(
+    language: str = Query(min_length=2, max_length=8),
+    limit: int = Query(default=50, le=200),
+):
+    """Lexeme mit mehreren Formen oder Bedeutungen als Split-Kandidaten."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT l.id AS entry_id, l.language, l.lemma, l.word_class,"
+            " l.status, l.source, l.attrs,"
+            " COALESCE((SELECT w.word FROM readings r"
+            "           JOIN word_forms w ON w.id = r.form_id"
+            "           WHERE r.lexeme_id = l.id ORDER BY r.id LIMIT 1),"
+            "          l.lemma) AS word,"
+            " (SELECT COUNT(*) FROM readings r WHERE r.lexeme_id = l.id)"
+            "   AS reading_count,"
+            " (SELECT COUNT(*) FROM meanings m WHERE m.lexeme_id = l.id"
+            "   AND m.status <> 'rejected') AS meaning_count,"
+            " (SELECT COUNT(*) FROM lexeme_images li WHERE li.lexeme_id = l.id)"
+            "   AS image_count,"
+            " (SELECT COUNT(*) FROM source_links s WHERE s.lexeme_id = l.id)"
+            "   AS source_link_count"
+            " FROM lexemes l"
+            " WHERE l.language = ?"
+            "   AND l.status NOT IN ('candidate', 'merged')"
+            "   AND ("
+            "     (SELECT COUNT(*) FROM readings r WHERE r.lexeme_id = l.id) > 1"
+            "     OR (SELECT COUNT(*) FROM meanings m WHERE m.lexeme_id = l.id"
+            "         AND m.status <> 'rejected') > 1"
+            "   )"
+            " ORDER BY"
+            "  (SELECT COUNT(*) FROM meanings m WHERE m.lexeme_id = l.id"
+            "   AND m.status <> 'rejected') DESC,"
+            "  (SELECT COUNT(*) FROM readings r WHERE r.lexeme_id = l.id) DESC,"
+            "  l.id"
+            " LIMIT ?",
+            (language.lower(), limit),
+        ).fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            attrs = _attrs(row)
+            item["split_into"] = attrs.get("split_into") or []
+            item["split_from"] = attrs.get("split_from")
+            item["already_split"] = bool(item["split_into"])
+            item["forms"] = [
+                {"form_id": r["form_id"], "word": r["word"]}
+                for r in conn.execute(
+                    "SELECT r.form_id, w.word FROM readings r"
+                    " JOIN word_forms w ON w.id = r.form_id"
+                    " WHERE r.lexeme_id = ? ORDER BY r.id",
+                    (row["entry_id"],),
+                ).fetchall()
+            ]
+            item["senses"] = [
+                {"sense_id": r["id"], "label": r["label"], "status": r["status"]}
+                for r in conn.execute(
+                    "SELECT id, label, status FROM meanings"
+                    " WHERE lexeme_id = ? AND status <> 'rejected'"
+                    " ORDER BY id",
+                    (row["entry_id"],),
+                ).fetchall()
+            ]
+            item.pop("attrs", None)
+            out.append(item)
+        return {"rows": out}
+    finally:
+        conn.close()
+
+
+@app.get("/lexemes/split-trace-queue")
+def lexemes_split_trace_queue(
+    language: str = Query(min_length=2, max_length=8),
+    limit: int = Query(default=50, le=200),
+):
+    """Bereits gesplittete Lexeme mit offener Kind-Spur."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT l.id AS entry_id, l.language, l.lemma, l.word_class,"
+            " l.status, l.source, l.attrs,"
+            " COALESCE((SELECT w.word FROM readings r"
+            "           JOIN word_forms w ON w.id = r.form_id"
+            "           WHERE r.lexeme_id = l.id ORDER BY r.id LIMIT 1),"
+            "          l.lemma) AS word"
+            " FROM lexemes l"
+            " WHERE l.language = ?"
+            "   AND l.status NOT IN ('candidate', 'merged')"
+            "   AND l.attrs LIKE '%split_into%'"
+            " ORDER BY l.id DESC LIMIT ?",
+            (language.lower(), limit),
+        ).fetchall()
+        out = []
+        for row in rows:
+            attrs = _attrs(row)
+            split_into = attrs.get("split_into") or []
+            if not isinstance(split_into, list) or not split_into:
+                continue
+            item = dict(row)
+            item["split_into"] = split_into
+            item["split_history"] = attrs.get("split_history") or []
+            item.pop("attrs", None)
+            out.append(item)
+            if len(out) >= limit:
+                break
         return {"rows": out}
     finally:
         conn.close()

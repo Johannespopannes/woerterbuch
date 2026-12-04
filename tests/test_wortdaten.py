@@ -805,3 +805,173 @@ def test_lexeme_split_lagert_formen_und_sinne_aus():
         "/lexemes/recheck-queue", params={"language": "de", "limit": 200}
     ).json()["rows"]
     assert {x["entry_id"] for x in queue} >= {eid, new_id}
+
+
+def test_lexeme_split_nimmt_related_assets_mit_und_laesst_undo_zu():
+    r = client.post(
+        "/word-forms/batch",
+        json={"forms": [
+            {"word": "AssetSplitA", "language": "de"},
+            {"word": "AssetSplitB", "language": "de"},
+        ]},
+        headers=KEY)
+    assert r.status_code == 200, r.text
+    form_a = client.get(
+        "/word-forms", params={"language": "de", "prefix": "AssetSplitA"}
+    ).json()[0]
+    form_b = client.get(
+        "/word-forms", params={"language": "de", "prefix": "AssetSplitB"}
+    ).json()[0]
+    eid = client.post(
+        "/lexemes/analyze",
+        json={"form_id": form_a["form_id"], "lemma": "AssetSplitA",
+              "word_class": "Substantiv", "definition": "Stamm",
+              "source": "test-analyse"},
+        headers=KEY).json()["id"]
+    conn = db.get_conn()
+    try:
+        conn.execute(
+            "INSERT INTO readings (form_id, lexeme_id, source)"
+            " VALUES (?, ?, 'test')",
+            (form_b["form_id"], eid),
+        )
+        conn.execute(
+            "INSERT INTO lexeme_forms (lexeme_id, form_id, cell)"
+            " VALUES (?, ?, '')",
+            (eid, form_b["form_id"]),
+        )
+        conn.execute(
+            "INSERT INTO lexeme_images (lexeme_id, filename, is_main)"
+            " VALUES (?, 'de-assetsplitb.png', 0)",
+            (eid,),
+        )
+        conn.execute(
+            "INSERT INTO lexeme_examples (lexeme_id, form_id, text, source)"
+            " VALUES (?, ?, 'Nebenform-Beispiel', 'test')",
+            (eid, form_b["form_id"]),
+        )
+        conn.execute(
+            "INSERT INTO source_links (lexeme_id, kind, url)"
+            " VALUES (?, 'wiktionary', 'https://example.org/assetsplit')",
+            (eid,),
+        )
+        conn.execute(
+            "INSERT INTO ratings (lexeme_id, understood, image, kind, session_id)"
+            " VALUES (?, 1, 'de-assetsplitb.png', 'image', 'split-sess')",
+            (eid,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    keep = client.post(
+        f"/entries/{eid}/senses",
+        json={"label": "bleibt", "word_class": "Substantiv"},
+        headers=KEY).json()["sense_id"]
+    move = client.post(
+        f"/entries/{eid}/senses",
+        json={"label": "wandert", "word_class": "Substantiv"},
+        headers=KEY).json()["sense_id"]
+    client.post(
+        f"/senses/{move}/images",
+        json={"filename": "de-assetsplitb.png", "assign": True},
+        headers=KEY)
+    candidates = client.get(
+        "/lexemes/split-candidate-queue",
+        params={"language": "de", "limit": 100},
+    ).json()["rows"]
+    cand = next(x for x in candidates if x["entry_id"] == eid)
+    assert cand["reading_count"] >= 2
+    assert cand["meaning_count"] >= 2
+    r = client.post(
+        f"/entries/{eid}/split",
+        json={"form_ids": [form_b["form_id"]], "sense_ids": [move],
+              "lemma": "AssetSplitB", "asset_mode": "related",
+              "reason": "Assets mitnehmen", "source": "test-split-assets"},
+        headers=KEY)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    new_id = body["new_entry_id"]
+    assert body["assets"]["mode"] == "related"
+    assert body["assets"]["images_copied"] >= 1
+    assert body["assets"]["examples_copied"] == 1
+    assert body["assets"]["source_links_copied"] == 1
+    assert body["assets"]["ratings_copied"] >= 1
+    conn = db.get_conn()
+    try:
+        # Quelle behält Assets
+        assert conn.execute(
+            "SELECT 1 FROM lexeme_images WHERE lexeme_id = ? AND filename = ?",
+            (eid, "de-assetsplitb.png"),
+        ).fetchone()
+        assert conn.execute(
+            "SELECT 1 FROM source_links WHERE lexeme_id = ? AND kind = ?",
+            (eid, "wiktionary"),
+        ).fetchone()
+        # Ziel hat Kopien
+        assert conn.execute(
+            "SELECT 1 FROM lexeme_images WHERE lexeme_id = ? AND filename = ?",
+            (new_id, "de-assetsplitb.png"),
+        ).fetchone()
+        assert conn.execute(
+            "SELECT 1 FROM source_links WHERE lexeme_id = ? AND kind = ?",
+            (new_id, "wiktionary"),
+        ).fetchone()
+        assert conn.execute(
+            "SELECT text FROM lexeme_examples WHERE lexeme_id = ?",
+            (new_id,),
+        ).fetchone()["text"] == "Nebenform-Beispiel"
+        assert conn.execute(
+            "SELECT 1 FROM ratings WHERE lexeme_id = ? AND image = ?",
+            (new_id, "de-assetsplitb.png"),
+        ).fetchone()
+        # Quell-Rating bleibt
+        assert conn.execute(
+            "SELECT 1 FROM ratings WHERE lexeme_id = ? AND image = ?",
+            (eid, "de-assetsplitb.png"),
+        ).fetchone()
+    finally:
+        conn.close()
+    traces = client.get(
+        "/lexemes/split-trace-queue",
+        params={"language": "de", "limit": 100},
+    ).json()["rows"]
+    assert any(x["entry_id"] == eid and new_id in x["split_into"] for x in traces)
+    # gezielte Nachkopie eines weiteren Assets
+    conn = db.get_conn()
+    try:
+        conn.execute(
+            "INSERT INTO lexeme_images (lexeme_id, filename, is_main)"
+            " VALUES (?, 'de-assetsplit-extra.png', 0)",
+            (eid,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    r = client.post(
+        f"/entries/{eid}/assets/copy",
+        json={"target_entry_id": new_id,
+              "image_filenames": ["de-assetsplit-extra.png"],
+              "reason": "Nachzug", "source": "test-asset-copy"},
+        headers=KEY)
+    assert r.status_code == 202, r.text
+    assert r.json()["assets"]["images_copied"] == 1
+    # Undo führt Kind zurück
+    r = client.post(
+        f"/entries/{new_id}/split/undo",
+        json={"reason": "Split war unnötig", "source": "test-split-undo"},
+        headers=KEY)
+    assert r.status_code == 202, r.text
+    assert r.json()["restored_entry_id"] == eid
+    assert r.json()["source_status"] == "merged"
+    restored_senses = client.get(f"/entries/{eid}/senses").json()["senses"]
+    assert {s["id"] for s in restored_senses} >= {keep, move}
+    neben_bundle = client.get(
+        "/wortdaten", params={"word": "AssetSplitB", "language": "de"}
+    ).json()
+    assert [lex["id"] for lex in neben_bundle["lexemes"]] == [eid]
+    # zweites Undo blockiert
+    r = client.post(
+        f"/entries/{new_id}/split/undo",
+        json={"reason": "nochmal", "source": "test-split-undo"},
+        headers=KEY)
+    assert r.status_code == 409
