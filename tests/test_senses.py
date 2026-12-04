@@ -803,6 +803,8 @@ def test_bildqueue_zeigt_wiederverwendbare_bedeutungsbilder():
         assert row["reusable_image_count"] == 1
         assert row["reusable_images"] == [fn]
         assert row["reusable_from_sense_ids"] == [s1]
+        assert row["entry_image_count"] >= 1
+        assert fn in row["entry_images"]
     finally:
         (IMAGES_DIR / fn).unlink(missing_ok=True)
 

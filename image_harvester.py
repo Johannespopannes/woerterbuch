@@ -290,24 +290,142 @@ def _gpuq_submit(cmd: list, priority: str) -> str | None:
     return None
 
 
-def _gpuq_wait(job_id: str, timeout_s: int = 2700) -> bool:
-    """Auf done/failed warten (Kaltstart der Lane braucht es bei ~10 min)."""
+def _gpuq_job_state(job_id: str) -> str | None:
+    """pending|claimed|done|failed oder None, wenn die Spur fehlt."""
+    for state in ("pending", "claimed", "done", "failed"):
+        if (_QUEUE_DIR / state / f"{job_id}.json").is_file():
+            return state
+    return None
+
+
+def _gpuq_find_inflight_by_cmd(cmd: list) -> str | None:
+    """Bereits eingereihten/laufenden Job mit identischem cmd finden."""
+    needle = [str(x) for x in cmd]
+    for state in ("pending", "claimed"):
+        folder = _QUEUE_DIR / state
+        if not folder.is_dir():
+            continue
+        for path in folder.glob("*.json"):
+            try:
+                job = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            jcmd = [str(x) for x in (job.get("cmd") or [])]
+            if jcmd == needle:
+                return str(job.get("id") or path.stem)
+    return None
+
+
+def _render_job_fingerprint(concept: str, out_path: Path, size: int,
+                            steps: int, seed: int) -> str:
+    return "|".join([
+        concept.strip(),
+        str(out_path.resolve()),
+        str(size),
+        str(steps),
+        str(seed),
+    ])
+
+
+def _render_ledger_path(out_path: Path) -> Path:
+    return out_path.with_name(out_path.name + ".render-job.json")
+
+
+def _load_render_ledger(out_path: Path) -> dict | None:
+    path = _render_ledger_path(out_path)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _save_render_ledger(out_path: Path, payload: dict) -> None:
+    path = _render_ledger_path(out_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def _clear_render_ledger(out_path: Path) -> None:
+    path = _render_ledger_path(out_path)
+    try:
+        path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _gpuq_wait(job_id: str, timeout_s: int = 2700) -> str:
+    """Auf Terminalzustand warten.
+
+    Rückgabe: 'done' | 'failed' | 'timeout'
+    """
     deadline = time.time() + timeout_s
+    poll_s = max(1, int(os.environ.get("WB_GPUQ_POLL_S", "10")))
     while time.time() < deadline:
-        if (_QUEUE_DIR / "done" / f"{job_id}.json").is_file():
-            return True
-        f = _QUEUE_DIR / "failed" / f"{job_id}.json"
-        if f.is_file():
+        state = _gpuq_job_state(job_id)
+        if state == "done":
+            return "done"
+        if state == "failed":
+            f = _QUEUE_DIR / "failed" / f"{job_id}.json"
             try:
                 rec = json.loads(f.read_text(encoding="utf-8"))
                 print(f"Queue-Job FEHLGESCHLAGEN (exit {rec.get('exit')}): "
                       f"{f}", file=sys.stderr)
             except Exception:
-                pass
-            return False
-        time.sleep(10)
+                print(f"Queue-Job FEHLGESCHLAGEN: {job_id}", file=sys.stderr)
+            return "failed"
+        time.sleep(poll_s)
     print(f"Queue-Job {job_id}: Timeout nach {timeout_s}s", file=sys.stderr)
-    return False
+    return "timeout"
+
+
+def _resolve_existing_render_job(
+    cmd: list,
+    out_path: Path,
+    fingerprint: str,
+) -> str | None:
+    """Aktiven Job aus Ledger oder Queue wiederfinden — ohne Neu-Einreihung."""
+    ledger = _load_render_ledger(out_path)
+    job_id = None
+    if ledger and ledger.get("fingerprint") == fingerprint:
+        job_id = ledger.get("job_id")
+    if not job_id:
+        job_id = _gpuq_find_inflight_by_cmd(cmd)
+        if job_id:
+            _save_render_ledger(out_path, {
+                "job_id": job_id,
+                "fingerprint": fingerprint,
+                "cmd": [str(x) for x in cmd],
+                "submitted_at": time.time(),
+                "recovered_from": "queue-scan",
+            })
+        return job_id
+    state = _gpuq_job_state(job_id)
+    if state in ("pending", "claimed", "done"):
+        return job_id
+    if state == "failed":
+        _clear_render_ledger(out_path)
+        return None
+    # Spur verloren: erst nach Grace neu einreihen, sonst Doppelaufträge.
+    submitted_at = float(ledger.get("submitted_at") or 0)
+    grace = int(os.environ.get("WB_RENDER_RESUBMIT_GRACE_S", "3600"))
+    age = time.time() - submitted_at if submitted_at else grace + 1
+    if age < grace:
+        print(
+            f"  Queue-Job {job_id}: Spur fehlt, Grace {int(grace - age)}s"
+            f" — kein Resubmit",
+            file=sys.stderr,
+        )
+        return job_id  # Sentinel: caller must not resubmit, just wait/fail
+    print(f"  Queue-Job {job_id}: Spur fehlt nach Grace — Resubmit erlaubt",
+          file=sys.stderr)
+    _clear_render_ledger(out_path)
+    return None
 
 
 def render_queued(concept: str, out_path: Path, size: int, steps: int,
@@ -317,8 +435,13 @@ def render_queued(concept: str, out_path: Path, size: int, steps: int,
     Der Job läuft als 'image_harvester.py --render-one ...' im Worker-
     Prozess und schreibt dieselbe Cache-Datei; wir warten auf done und
     prüfen dann nur noch das Ergebnis.
+
+    Timeout oder erneuter Lauf erzeugen keinen zweiten identischen Auftrag,
+    solange der bestehende Job noch pending/claimed ist oder die
+    Resubmit-Grace läuft.
     """
     if out_path.is_file() and out_path.stat().st_size > 1000:
+        _clear_render_ledger(out_path)
         return True  # Cache-Treffer
     # Cloud-Modus: Bilder ueber das ModelHub-Gateway (Flux-Lane auf
     # Schleppi). Jedes Bild MUSS ueber die icons-GPU-Queue eingereiht
@@ -337,21 +460,64 @@ def render_queued(concept: str, out_path: Path, size: int, steps: int,
                str(Path(__file__).resolve()),
                "--render-one", concept, str(out_path), str(size),
                str(steps), str(seed)]
-        job_id = _gpuq_submit(cmd, os.environ.get("WB_QUEUE_PRIO", "medium"))
-        if not job_id:
-            print("  Queue-Einreihung fehlgeschlagen; kein Direkt-Fallback",
-                  file=sys.stderr)
-            return False
-        # Stau-Abbau übers Wochenende: ein Bild darf bis zu 3 h in der
-        # Queue warten, bevor es verfällt (dann Direkt-Cloud-Fallback im
-        # nächsten Zyklus statt sofort).
-        # Default früher 10800s — blockierte die monolithische Pipeline Stunden.
-        # Über PROZESS/Env kürzbar (prozess.tassekaffee.com setzt WB_GPUQ_WAIT_S).
-        ok = _gpuq_wait(
-            job_id,
-            timeout_s=int(os.environ.get("WB_GPUQ_WAIT_S", "1800")),
+        fingerprint = _render_job_fingerprint(
+            concept, out_path, size, steps, seed
         )
-        return ok and out_path.is_file() and out_path.stat().st_size > 1000
+        job_id = _resolve_existing_render_job(cmd, out_path, fingerprint)
+        submitted_now = False
+        if not job_id:
+            job_id = _gpuq_submit(
+                cmd, os.environ.get("WB_QUEUE_PRIO", "medium")
+            )
+            if not job_id:
+                print("  Queue-Einreihung fehlgeschlagen; kein Direkt-Fallback",
+                      file=sys.stderr)
+                return False
+            submitted_now = True
+            _save_render_ledger(out_path, {
+                "job_id": job_id,
+                "fingerprint": fingerprint,
+                "cmd": [str(x) for x in cmd],
+                "submitted_at": time.time(),
+            })
+        else:
+            state = _gpuq_job_state(job_id)
+            if state is None:
+                # Grace-Phase: kein neuer Auftrag.
+                return False
+            if state == "done":
+                _clear_render_ledger(out_path)
+                return out_path.is_file() and out_path.stat().st_size > 1000
+            print(f"  Queue-Job {job_id} weiterverfolgen"
+                  f" ({state}, kein Resubmit)", flush=True)
+        wait_s = int(os.environ.get("WB_GPUQ_WAIT_S", "1800"))
+        result = _gpuq_wait(job_id, timeout_s=wait_s)
+        if result == "done":
+            _clear_render_ledger(out_path)
+            return out_path.is_file() and out_path.stat().st_size > 1000
+        if result == "failed":
+            _clear_render_ledger(out_path)
+            return False
+        # Timeout: Ledger behalten — nächster Zyklus verfolgt denselben Job.
+        state = _gpuq_job_state(job_id) or "unknown"
+        _save_render_ledger(out_path, {
+            "job_id": job_id,
+            "fingerprint": fingerprint,
+            "cmd": [str(x) for x in cmd],
+            "submitted_at": (
+                (_load_render_ledger(out_path) or {}).get("submitted_at")
+                or time.time()
+            ),
+            "last_wait_timeout_at": time.time(),
+            "last_state": state,
+            "submitted_now": submitted_now,
+        })
+        print(
+            f"  Queue-Job {job_id}: Timeout — bleibt aktiv ({state}),"
+            f" kein identischer Resubmit",
+            file=sys.stderr,
+        )
+        return False
     # Läuft der Harvester selbst ALS Queue-Job (gpu), hält der Worker
     # bereits das GPU-Lock — innere Render-Jobs doppelt einzureihen
     # würde sich gegenseitig aushungern (Deadlock bis Timeout).
@@ -359,6 +525,42 @@ def render_queued(concept: str, out_path: Path, size: int, steps: int,
         return render(concept, out_path, size, steps, seed)
     print("  Rendern ausserhalb der Queue ist deaktiviert", file=sys.stderr)
     return False
+
+
+def try_reuse_existing_images(entry: dict) -> dict | None:
+    """Vorhandene Schwester-/Eintragsbilder zuordnen statt neu zu rendern."""
+    sense_id = entry.get("sense_id")
+    if not sense_id:
+        return None
+    if int(entry.get("reusable_image_count") or 0) > 0:
+        try:
+            return api_post(f"/senses/{sense_id}/images/reuse", {})
+        except Exception as e:
+            print(f"  Sinn {sense_id}: Bild-Reuse fehlgeschlagen: {e}",
+                  file=sys.stderr)
+    entry_images = entry.get("entry_images") or []
+    if not entry_images:
+        return None
+    assigned = []
+    for filename in entry_images:
+        try:
+            api_post(
+                f"/senses/{sense_id}/images",
+                {"filename": filename, "assign": True},
+            )
+            assigned.append(filename)
+        except Exception as e:
+            print(f"  Sinn {sense_id}: Eintragsbild {filename!r} "
+                  f"nicht zuordenbar: {e}", file=sys.stderr)
+    if not assigned:
+        return None
+    return {
+        "ok": True,
+        "sense_id": sense_id,
+        "copied": len(assigned),
+        "images": assigned,
+        "source": "entry_images",
+    }
 
 
 GEMMA_URL = os.environ.get("GEMMA_URL", "http://127.0.0.1:8082/v1")
@@ -508,7 +710,7 @@ def main() -> None:
         todo = todo[: args.limit]
     print(f"{len(todo)} geprüfte Bedeutungen ohne Bild ({args.language})")
 
-    done = failed = 0
+    done = failed = reused = 0
     for i in range(0, len(todo), 50):
         # Pause-Datei: andere Jobs (z. B. fix_images) können die GPU für
         # sich reservieren, ohne diesen Langläufer abzuwürgen
@@ -517,11 +719,30 @@ def main() -> None:
             print("  pausiert (PAUSE-Datei) …", flush=True)
             time.sleep(20)
         chunk = todo[i:i + 50]
+        # Zuerst vorhandene Bilder wiederverwenden — spart Renderaufträge.
+        render_chunk: list[dict] = []
         for e in chunk:
+            try:
+                reuse = try_reuse_existing_images(e)
+                if reuse and int(reuse.get("copied") or 0) > 0:
+                    reused += 1
+                    done += 1
+                    print(
+                        f"  {e['word']!r}: {reuse.get('copied')} Bild(er) "
+                        f"wiederverwendet",
+                        flush=True,
+                    )
+                    continue
+            except Exception as e0:
+                print(f"  {e['word']!r}: Reuse-Fehler: {e0}", file=sys.stderr)
+            render_chunk.append(e)
+        for e in render_chunk:
             e["motif_key"] = (
                 f"{e['word']} ({e['label']}): {str(e.get('text') or '')[:180]}")
-        concepts = translate_batch([e["motif_key"] for e in chunk], lang_name)
-        for e in chunk:
+        concepts = translate_batch(
+            [e["motif_key"] for e in render_chunk], lang_name
+        ) if render_chunk else {}
+        for e in render_chunk:
             try:
                 concept = concepts.get(e["motif_key"])
                 if not concept:
@@ -595,9 +816,10 @@ def main() -> None:
                 failed += 1
             time.sleep(args.delay)
         print(f"[{args.language}] {min(i + 50, len(todo))}/{len(todo)} "
-              f"bearbeitet — {done} hochgeladen, {failed} Fehler")
+              f"bearbeitet — {done} erledigt ({reused} reuse), "
+              f"{failed} Fehler")
 
-    print(f"fertig: {done} Bilder hochgeladen, {failed} Fehler")
+    print(f"fertig: {done} Bilder erledigt ({reused} reuse), {failed} Fehler")
     # Fehler (z. B. 502er Uploads) ueber Nacht nicht aufgeben: Rueckgabe-
     # code != 0 -> die Nacht-Pipeline startet die Sprache erneut.
     if failed and not args.limit:

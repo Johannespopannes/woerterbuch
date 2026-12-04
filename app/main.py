@@ -3624,6 +3624,14 @@ def senses_image_queue(
                 {r["source_sense_id"] for r in reuse_rows}
             )
             item["reusable_image_count"] = len(item["reusable_images"])
+            entry_imgs = conn.execute(
+                "SELECT filename FROM lexeme_images"
+                " WHERE lexeme_id = ?"
+                " ORDER BY is_main DESC, id",
+                (row["entry_id"],),
+            ).fetchall()
+            item["entry_images"] = [r["filename"] for r in entry_imgs]
+            item["entry_image_count"] = len(item["entry_images"])
             out.append(item)
         return {"rows": out}
     finally:
