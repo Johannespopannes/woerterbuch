@@ -241,12 +241,28 @@ def _submit_task_job(
 
 
 def _parse_json_obj(raw: str) -> dict:
-    try:
-        m = re.search(r"\{.*\}", raw, re.S)
-        obj = json.loads(m.group(0)) if m else {}
-        return obj if isinstance(obj, dict) else {}
-    except Exception:
+    """Extrahiert das letzte sinnvolle JSON-Objekt (auch aus Reasoning-Prosa)."""
+    text = (raw or "").strip()
+    if not text:
         return {}
+    candidates: list[dict] = []
+    dec = json.JSONDecoder()
+    for i, ch in enumerate(text):
+        if ch != "{":
+            continue
+        try:
+            obj, _end = dec.raw_decode(text[i:])
+        except Exception:
+            continue
+        if isinstance(obj, dict) and obj:
+            candidates.append(obj)
+    if not candidates:
+        return {}
+    # Bevorzuge nummerierte Batch-Antworten {"1":...}
+    for obj in reversed(candidates):
+        if any(str(k).isdigit() for k in obj):
+            return obj
+    return candidates[-1]
 
 
 # ---------- Recheck ----------
