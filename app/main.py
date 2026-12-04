@@ -1966,6 +1966,14 @@ class SenseLinkIn(BaseModel):
     source: str = Field(default="manual", max_length=40)
 
 
+class EtymologyResolveIn(BaseModel):
+    """Nicht-destruktive Auflösung konkurrierender Herkunftsclaims."""
+    accepted_link_id: int | None = None
+    accepted_claim: str | None = Field(default=None, max_length=190)
+    note: str = Field(default="", max_length=300)
+    source: str = Field(default="etym-resolve", max_length=40)
+
+
 class PronunciationIn(BaseModel):
     form_id: int | None = None
     transcription: str = Field(min_length=1, max_length=200)
@@ -2025,9 +2033,21 @@ def _senses_fuer_eintrag(conn, entry_id: int) -> list[dict]:
             " JOIN lexemes l2 ON l2.id = m2.lexeme_id"
             " WHERE t.from_meaning_id = ? ORDER BY language, word",
             (sid,)).fetchall()
-        links = conn.execute(
-            "SELECT kind, url, claim, source FROM meaning_links"
-            " WHERE meaning_id = ? ORDER BY kind, claim", (sid,)).fetchall()
+        links = [
+            {
+                "id": r["id"],
+                "kind": r["kind"],
+                "url": r["url"],
+                "claim": r["claim"],
+                "source": r["source"],
+                "status": _link_review_status(r["kind"]),
+            }
+            for r in conn.execute(
+                "SELECT id, kind, url, claim, source FROM meaning_links"
+                " WHERE meaning_id = ? ORDER BY kind, claim, id",
+                (sid,),
+            ).fetchall()
+        ]
         imgs = conn.execute(
             "SELECT filename FROM meaning_images WHERE meaning_id = ?"
             " ORDER BY id", (sid,)).fetchall()
@@ -2076,11 +2096,30 @@ def _senses_fuer_eintrag(conn, entry_id: int) -> list[dict]:
             "translations": [dict(t) for t in trans],
             "synonyms": [dict(x) for x in syns],
             "examples": examples,
-            "links": [dict(l) for l in links],
+            "links": links,
             "images": [i["filename"] for i in imgs],
             "evidence_signals": evidence_signals,
         })
     return out
+
+
+_ETYM_ACTIVE_KIND = "etymologie"
+_ETYM_ALT_KIND = "etymologie-alt"
+_LINK_TYPE_WEIGHTS = {
+    "etymologie": 2,
+    "etymologie-alt": 0,
+    "dwds": 1,
+    "wiktionary": 1,
+    "wikipedia": 1,
+}
+
+
+def _link_review_status(kind: str) -> str:
+    if kind == _ETYM_ACTIVE_KIND:
+        return "accepted"
+    if kind == _ETYM_ALT_KIND:
+        return "contested"
+    return "supporting"
 
 
 def _sense_evidence_signals(conn, sense_id: int, entry_id: int) -> dict:
@@ -2090,11 +2129,21 @@ def _sense_evidence_signals(conn, sense_id: int, entry_id: int) -> dict:
     ).fetchone()
     lex_conf = row["confidence"] if row else None
     sprache_unsicher = int(row["sprache_unsicher"] or 0) if row else 0
+    link_rows = conn.execute(
+        "SELECT kind, COUNT(*) AS n FROM meaning_links"
+        " WHERE meaning_id = ? GROUP BY kind",
+        (sense_id,),
+    ).fetchall()
+    link_kinds = {r["kind"]: r["n"] for r in link_rows}
+    active_etym = int(link_kinds.get(_ETYM_ACTIVE_KIND, 0))
+    contested_etym = int(link_kinds.get(_ETYM_ALT_KIND, 0))
+    supporting_links = sum(
+        n for kind, n in link_kinds.items()
+        if kind not in (_ETYM_ACTIVE_KIND, _ETYM_ALT_KIND)
+    )
     counts = {
-        "meaning_link_count": conn.execute(
-            "SELECT COUNT(*) AS n FROM meaning_links WHERE meaning_id = ?",
-            (sense_id,),
-        ).fetchone()["n"],
+        "meaning_link_count": sum(link_kinds.values()),
+        "supporting_link_count": supporting_links,
         "example_count": conn.execute(
             "SELECT COUNT(*) AS n FROM meaning_examples WHERE meaning_id = ?",
             (sense_id,),
@@ -2112,11 +2161,8 @@ def _sense_evidence_signals(conn, sense_id: int, entry_id: int) -> dict:
             " WHERE a_meaning_id = ? OR b_meaning_id = ?",
             (sense_id, sense_id),
         ).fetchone()["n"],
-        "etymology_claim_count": conn.execute(
-            "SELECT COUNT(*) AS n FROM meaning_links"
-            " WHERE meaning_id = ? AND kind = 'etymologie'",
-            (sense_id,),
-        ).fetchone()["n"],
+        "etymology_claim_count": active_etym,
+        "etymology_contested_count": contested_etym,
         "entry_source_link_count": conn.execute(
             "SELECT COUNT(*) AS n FROM source_links WHERE lexeme_id = ?",
             (entry_id,),
@@ -2125,19 +2171,23 @@ def _sense_evidence_signals(conn, sense_id: int, entry_id: int) -> dict:
             "SELECT COUNT(*) AS n FROM lexeme_examples WHERE lexeme_id = ?",
             (entry_id,),
         ).fetchone()["n"],
+        "link_kinds": link_kinds,
     }
     score = 0
-    score += min(counts["meaning_link_count"], 2)
+    for kind, n in link_kinds.items():
+        weight = _LINK_TYPE_WEIGHTS.get(kind, 1 if not kind.startswith("etymologie") else 0)
+        score += min(n, 2) * weight
     score += min(counts["example_count"], 2)
     score += 1 if counts["image_count"] else 0
     score += 1 if counts["translation_count"] else 0
     score += 1 if counts["synonym_count"] else 0
     score += 1 if counts["entry_source_link_count"] else 0
-    score += 1 if counts["etymology_claim_count"] else 0
     score += 1 if lex_conf is not None and lex_conf >= 0.8 else 0
     if sprache_unsicher:
         score -= 1
-    if score >= 5 and not sprache_unsicher:
+    if active_etym > 1:
+        score -= 1
+    if score >= 5 and not sprache_unsicher and active_etym <= 1:
         band = "strong"
     elif score >= 3:
         band = "partial"
@@ -2147,8 +2197,32 @@ def _sense_evidence_signals(conn, sense_id: int, entry_id: int) -> dict:
     counts["sprache_unsicher"] = sprache_unsicher
     counts["score"] = score
     counts["band"] = band
-    counts["etymology_conflict"] = counts["etymology_claim_count"] > 1
+    counts["etymology_conflict"] = active_etym > 1
+    counts["etymology_resolved"] = active_etym == 1 and contested_etym > 0
     return counts
+
+
+def _demote_etym_claim(conn, link_row, resolve_source: str) -> None:
+    """Aktiven Herkunftsclaim als Alternative erhalten (nicht löschen)."""
+    note_source = resolve_source[:40]
+    existing_alt = conn.execute(
+        "SELECT id FROM meaning_links"
+        " WHERE meaning_id = ? AND kind = ? AND claim = ?",
+        (link_row["meaning_id"], _ETYM_ALT_KIND, link_row["claim"]),
+    ).fetchone()
+    if existing_alt:
+        conn.execute(
+            "UPDATE meaning_links SET url = ?, source = ? WHERE id = ?",
+            (link_row["url"], note_source, existing_alt["id"]),
+        )
+        # Die aktive Doppelbelegung entfällt; der Claim bleibt unter
+        # etymologie-alt erhalten.
+        conn.execute("DELETE FROM meaning_links WHERE id = ?", (link_row["id"],))
+        return
+    conn.execute(
+        "UPDATE meaning_links SET kind = ?, source = ? WHERE id = ?",
+        (_ETYM_ALT_KIND, note_source, link_row["id"]),
+    )
 
 
 @app.post("/entries/{entry_id}/senses", status_code=201)
@@ -2853,11 +2927,33 @@ def senses_etym_conflict_queue(
         for row in rows:
             item = dict(row)
             item["claims"] = [
-                dict(r) for r in conn.execute(
-                    "SELECT url, claim, source FROM meaning_links"
-                    " WHERE meaning_id = ? AND kind = 'etymologie'"
-                    " ORDER BY claim, url",
-                    (row["sense_id"],),
+                {
+                    "id": r["id"],
+                    "url": r["url"],
+                    "claim": r["claim"],
+                    "source": r["source"],
+                    "status": "accepted",
+                }
+                for r in conn.execute(
+                    "SELECT id, url, claim, source FROM meaning_links"
+                    " WHERE meaning_id = ? AND kind = ?"
+                    " ORDER BY claim, url, id",
+                    (row["sense_id"], _ETYM_ACTIVE_KIND),
+                ).fetchall()
+            ]
+            item["contested_claims"] = [
+                {
+                    "id": r["id"],
+                    "url": r["url"],
+                    "claim": r["claim"],
+                    "source": r["source"],
+                    "status": "contested",
+                }
+                for r in conn.execute(
+                    "SELECT id, url, claim, source FROM meaning_links"
+                    " WHERE meaning_id = ? AND kind = ?"
+                    " ORDER BY claim, url, id",
+                    (row["sense_id"], _ETYM_ALT_KIND),
                 ).fetchall()
             ]
             item["entry_source_links"] = [
@@ -2872,6 +2968,112 @@ def senses_etym_conflict_queue(
             )
             out.append(item)
         return {"rows": out}
+    finally:
+        conn.close()
+
+
+@app.post("/senses/{sense_id}/etymology/resolve", status_code=202)
+def resolve_etymology_claims(sense_id: int, body: EtymologyResolveIn,
+                             _=Depends(require_api_key)):
+    """Konkurrierende Herkunftsclaims nicht-destruktiv auflösen.
+
+    Der akzeptierte Claim bleibt unter kind='etymologie'. Alle anderen
+    aktiven Herkunftsclaims werden als kind='etymologie-alt' erhalten,
+    nicht gelöscht.
+    """
+    if body.accepted_link_id is None and not (body.accepted_claim or "").strip():
+        raise HTTPException(
+            400, "accepted_link_id oder accepted_claim ist erforderlich"
+        )
+    conn = get_conn()
+    try:
+        sense = conn.execute(
+            "SELECT id, lexeme_id FROM meanings WHERE id = ?",
+            (sense_id,),
+        ).fetchone()
+        if not sense:
+            raise HTTPException(404, f"Sinn {sense_id} nicht gefunden")
+        active = conn.execute(
+            "SELECT id, meaning_id, kind, url, claim, source FROM meaning_links"
+            " WHERE meaning_id = ? AND kind = ? ORDER BY id",
+            (sense_id, _ETYM_ACTIVE_KIND),
+        ).fetchall()
+        alts = conn.execute(
+            "SELECT id, meaning_id, kind, url, claim, source FROM meaning_links"
+            " WHERE meaning_id = ? AND kind = ? ORDER BY id",
+            (sense_id, _ETYM_ALT_KIND),
+        ).fetchall()
+        candidates = list(active) + list(alts)
+        if not candidates:
+            raise HTTPException(404, "Keine Herkunftsclaims vorhanden")
+        accepted = None
+        if body.accepted_link_id is not None:
+            accepted = next(
+                (r for r in candidates if r["id"] == body.accepted_link_id),
+                None,
+            )
+            if not accepted:
+                raise HTTPException(
+                    404, f"Claim-Link {body.accepted_link_id} nicht gefunden"
+                )
+        else:
+            wanted = body.accepted_claim.strip()
+            matches = [r for r in candidates if r["claim"] == wanted]
+            if not matches:
+                raise HTTPException(
+                    404, f"Claim {wanted!r} nicht gefunden"
+                )
+            accepted = matches[0]
+        resolve_source = body.source
+        if body.note.strip():
+            resolve_source = f"{body.source}:{body.note.strip()}"[:40]
+        # Akzeptierten Claim aktiv halten bzw. aus Alternative zurückholen.
+        if accepted["kind"] == _ETYM_ALT_KIND:
+            clash = conn.execute(
+                "SELECT id FROM meaning_links"
+                " WHERE meaning_id = ? AND kind = ? AND claim = ?",
+                (sense_id, _ETYM_ACTIVE_KIND, accepted["claim"]),
+            ).fetchone()
+            if clash:
+                conn.execute(
+                    "UPDATE meaning_links SET url = ?, source = ? WHERE id = ?",
+                    (accepted["url"], resolve_source, clash["id"]),
+                )
+                # Alternative bleibt erhalten; doppelte Aktivzeile wird vermieden.
+                accepted_id = clash["id"]
+            else:
+                conn.execute(
+                    "UPDATE meaning_links SET kind = ?, source = ? WHERE id = ?",
+                    (_ETYM_ACTIVE_KIND, resolve_source, accepted["id"]),
+                )
+                accepted_id = accepted["id"]
+        else:
+            conn.execute(
+                "UPDATE meaning_links SET source = ? WHERE id = ?",
+                (resolve_source, accepted["id"]),
+            )
+            accepted_id = accepted["id"]
+        demoted = 0
+        for row in active:
+            if row["id"] == accepted_id or row["claim"] == accepted["claim"]:
+                if row["id"] != accepted_id:
+                    # Identischer Claim in zweiter Aktivzeile: in Alternative
+                    # überführen bzw. mit bestehender Alternative zusammenführen.
+                    _demote_etym_claim(conn, row, resolve_source)
+                    demoted += 1
+                continue
+            _demote_etym_claim(conn, row, resolve_source)
+            demoted += 1
+        conn.commit()
+        signals = _sense_evidence_signals(conn, sense_id, sense["lexeme_id"])
+        return {
+            "ok": True,
+            "sense_id": sense_id,
+            "accepted_link_id": accepted_id,
+            "accepted_claim": accepted["claim"],
+            "demoted": demoted,
+            "evidence_signals": signals,
+        }
     finally:
         conn.close()
 

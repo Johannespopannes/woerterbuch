@@ -392,6 +392,81 @@ def test_etym_conflict_queue_zeigt_konkurrierende_claims():
     }
 
 
+def test_etymology_resolve_erhaelt_konkurrierende_claims():
+    eid = _eintrag("etymresolve", "de", "mehrdeutig")
+    sid = _sinn(eid, "Sinn mit Resolve")
+    for claim, url in (
+        ("aus dem Lateinischen", "https://example.org/latin2"),
+        ("aus dem Französischen", "https://example.org/french2"),
+    ):
+        r = client.post(
+            f"/senses/{sid}/links",
+            json={"kind": "etymologie", "url": url, "claim": claim,
+                  "source": "test"},
+            headers=KEY,
+        )
+        assert r.status_code == 200, r.text
+    senses = client.get(f"/entries/{eid}/senses").json()["senses"]
+    links = next(x for x in senses if x["id"] == sid)["links"]
+    accepted = next(x for x in links if x["claim"] == "aus dem Lateinischen")
+    r = client.post(
+        f"/senses/{sid}/etymology/resolve",
+        json={"accepted_link_id": accepted["id"],
+              "note": "lateinische Herkunft belegt",
+              "source": "test-resolve"},
+        headers=KEY,
+    )
+    assert r.status_code == 202, r.text
+    body = r.json()
+    assert body["demoted"] == 1
+    assert body["evidence_signals"]["etymology_conflict"] is False
+    assert body["evidence_signals"]["etymology_resolved"] is True
+    assert body["evidence_signals"]["etymology_contested_count"] == 1
+    senses = client.get(f"/entries/{eid}/senses").json()["senses"]
+    links = next(x for x in senses if x["id"] == sid)["links"]
+    by_claim = {x["claim"]: x for x in links}
+    assert by_claim["aus dem Lateinischen"]["kind"] == "etymologie"
+    assert by_claim["aus dem Lateinischen"]["status"] == "accepted"
+    assert by_claim["aus dem Französischen"]["kind"] == "etymologie-alt"
+    assert by_claim["aus dem Französischen"]["status"] == "contested"
+    rows = client.get(
+        "/senses/etym-conflict-queue", params={"language": "de", "limit": 50}
+    ).json()["rows"]
+    assert all(r["sense_id"] != sid for r in rows)
+
+
+def test_evidence_signals_gewichten_belegtypen():
+    eid = _eintrag("Beleggewicht", "de", "x")
+    sid = _sinn(eid, "Sinn")
+    client.post(
+        f"/senses/{sid}/links",
+        json={"kind": "dwds", "url": "https://example.org/dwds",
+              "claim": "allgemein", "source": "test"},
+        headers=KEY,
+    )
+    client.post(
+        f"/senses/{sid}/links",
+        json={"kind": "etymologie", "url": "https://example.org/etym-w",
+              "claim": "Herkunft A", "source": "test"},
+        headers=KEY,
+    )
+    client.post(
+        f"/senses/{sid}/links",
+        json={"kind": "etymologie", "url": "https://example.org/etym-w2",
+              "claim": "Herkunft B", "source": "test"},
+        headers=KEY,
+    )
+    senses = client.get(f"/entries/{eid}/senses").json()["senses"]
+    signals = next(x for x in senses if x["id"] == sid)["evidence_signals"]
+    assert signals["link_kinds"]["dwds"] == 1
+    assert signals["etymology_claim_count"] == 2
+    assert signals["etymology_conflict"] is True
+    assert signals["supporting_link_count"] == 1
+    # Herkunftsclaims zählen stärker als allgemeine Belege, Konflikte
+    # mindern das Signal jedoch wieder.
+    assert signals["score"] >= 2
+
+
 def test_evidence_queue_zeigt_schwaechere_sinne():
     stark = _eintrag("Starkwort", "de", "x")
     schwach = _eintrag("Schwachwort", "de", "x")
