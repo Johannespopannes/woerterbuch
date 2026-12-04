@@ -53,7 +53,7 @@ PROMPT_TRANSLATE = (
     " Ungefähre "
     "Entsprechungen bekommen ungefaehr=true — nichts erfinden: wenn "
     "keine Entsprechung existiert, leere Liste. Antworte NUR mit einem "
-    'JSON-Objekt {"1":[{"wort":"...","ungefaehr":false}],"2":[],...}.'
+    'JSON-Objekt {{"1":[{{"wort":"...","ungefaehr":false}}],"2":[],...}}.'
     "\n\n"
 )
 
