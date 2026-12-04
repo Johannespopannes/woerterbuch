@@ -39,9 +39,30 @@ import urllib.request
 
 MODEL_BASE_URL = os.environ.get("MODEL_BASE_URL", "https://api.openai.com/v1")
 # Cloud-Quota-Fallback: bei 429 (Kontingent aufgebraucht) wechselt chat()
-# fuer den Rest dieses Prozesses auf dieses Modell. Die Pipeline setzt es
-# nur fuer Sprachen, die das Fallback-Modell beherrscht (de en es fr it tr).
-FALLBACK_MODEL = os.environ.get("FALLBACK_MODEL", "")
+# fuer den Rest dieses Prozesses auf dieses Modell. Pipeline/prozess setzen
+# nur Small-4 (mistral-small-4-119b:schleppi) fuer de/en/es/fr/it/tr/tn.
+# Die alte Notfall-Lane mistral-small-3.2-24b ist verboten — wenn Small-4
+# wegen Flux/GPU nicht ladbar ist (409 device_busy), bleiben wir in der Cloud.
+_CLOUD_DEFAULT = "mistral-large-4:cloud"
+
+
+def _is_forbidden_24b(name: str) -> bool:
+    n = (name or "").lower()
+    return "3.2-24b" in n or "mistral-small-3.2" in n
+
+
+def _sanitize_fallback(name: str) -> str:
+    n = (name or "").strip()
+    if not n:
+        return ""
+    if _is_forbidden_24b(n):
+        print(f"  WARN: FALLBACK_MODEL={n!r} ist 24B-Notfall — ignoriert "
+              f"(Cloud / Small-4 only)", flush=True)
+        return ""
+    return n
+
+
+FALLBACK_MODEL = _sanitize_fallback(os.environ.get("FALLBACK_MODEL", ""))
 
 
 def post_chat_completions(body: dict, timeout: int) -> dict:
@@ -53,10 +74,12 @@ def post_chat_completions(body: dict, timeout: int) -> dict:
     * Cloud (mistral-large-4:cloud & Co.): anhaltende 429 = Kontingent
       aufgebraucht -> nach ~3 Fehlversuchen auf FALLBACK_MODEL umschalten;
       der Prozess bleibt danach prozessweit auf dem Fallback.
-    409 (modelhub_busy) wird wie Lane-429 gebackofft, gilt aber NIE als
-    Cloud-Quota-Signal (kein Fallback-Trigger).
+    409 (modelhub_busy / device_busy): wie Lane-429 backoffen, aber NIE
+      Cloud-Quota-Signal. Liegt der Request bereits auf dem lokalen
+      Fallback und die GPU ist belegt (Flux), zurueck zur Cloud — kein
+      Griff zur 24B-Notfall-Lane.
     Andere Fehler werden sofort weitergeworfen."""
-    global MODEL_NAME
+    global MODEL_NAME, FALLBACK_MODEL
     lane_markers = (":laptop", ":workstation", ":schleppi")
     if FALLBACK_MODEL and MODEL_NAME == FALLBACK_MODEL:
         # Prozessweit persistieren: Caller mit eigenem Modell-Parameter
@@ -76,11 +99,26 @@ def post_chat_completions(body: dict, timeout: int) -> dict:
             if e.code not in (429, 409):
                 raise
             retries += 1
+            cur = str(body.get("model", ""))
+            on_local_fallback = bool(
+                FALLBACK_MODEL
+                and cur == FALLBACK_MODEL
+                and any(t in FALLBACK_MODEL for t in lane_markers))
+            # Lokales Small-4 nicht ladbar (Flux/device_busy) → Cloud behalten
+            if e.code == 409 and on_local_fallback:
+                stay = (_PRIMARY_MODEL
+                        if not any(t in _PRIMARY_MODEL for t in lane_markers)
+                        else _CLOUD_DEFAULT)
+                print(f"  Fallback lokal busy (409) — bleibe bei Cloud: {stay}",
+                      flush=True)
+                body["model"] = stay
+                MODEL_NAME = stay
+                FALLBACK_MODEL = ""
+                continue
             _cloud = (e.code == 429
-                      and not any(t in str(body.get("model", ""))
-                                  for t in lane_markers))
+                      and not any(t in cur for t in lane_markers))
             if (_cloud and FALLBACK_MODEL
-                    and body.get("model") != FALLBACK_MODEL and retries >= 3):
+                    and cur != FALLBACK_MODEL and retries >= 3):
                 print(f"  Cloud-429 anhaltend — Fallback: {FALLBACK_MODEL}")
                 body["model"] = FALLBACK_MODEL
                 MODEL_NAME = FALLBACK_MODEL
@@ -95,6 +133,11 @@ def post_chat_completions(body: dict, timeout: int) -> dict:
             time.sleep(wait)
 MODEL_API_KEY = os.environ.get("MODEL_API_KEY", "dummy")
 MODEL_NAME = os.environ.get("MODEL_NAME", "gpt-4o-mini")
+if _is_forbidden_24b(MODEL_NAME):
+    print(f"  WARN: MODEL_NAME={MODEL_NAME!r} ist 24B-Notfall — "
+          f"umgeleitet auf {_CLOUD_DEFAULT}", flush=True)
+    MODEL_NAME = _CLOUD_DEFAULT
+_PRIMARY_MODEL = MODEL_NAME
 # Langsame Lanes (dichte 32B auf CPU: 1–2,5 t/s) brauchen je Aufruf
 # Minuten statt Sekunden — pro Lane hochsetzen, z. B. MODEL_TIMEOUT=900.
 MODEL_TIMEOUT = int(os.environ.get("MODEL_TIMEOUT", "300"))

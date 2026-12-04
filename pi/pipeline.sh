@@ -70,6 +70,10 @@ LANGS_IMG=(de en es fr it ru zh ja hi ar tn tlh ko tr th bg uk)
 #     halbieren) und MODEL_TIMEOUT=900 setzen.
 #   * Modell je Sprache hier in modell_fuer() eintragen, wenn die Lane
 #     im ModelHub live ist.
+#   * Cloud-Default / tn: immer mistral-large-4:cloud; lokaler Fallback
+#     nur mistral-small-4-119b:schleppi (Version 4). Niemals die alte
+#     Notfall-Lane mistral-small-3.2-24b — wenn Small-4 wegen Flux/GPU
+#     nicht ladbar ist, in der Cloud bleiben (harvester.py).
 
 log()  { echo; echo "======== $(date '+%d.%m. %H:%M:%S')  $1 ========"; }
 run()  { echo "---- $(date '+%H:%M:%S') START: $*"; python -u "$@" || echo "!! $* (rc=$?)"; echo "---- $(date '+%H:%M:%S') ENDE: $*"; }
@@ -94,7 +98,9 @@ modell_fuer() {
     bg) echo "bggpt-gemma-3-27b:laptop" ;;
     uk) echo "lapa-12b:laptop" ;;
     hi) echo "$QWEN" ;;
-    *)  echo "$MISTRAL" ;;   # de en fr it tn tlh + Fallback
+    # tn/en/es/fr/it/tlh und unbekannte Defaults: Cloud Large-4
+    tn|en|es|fr|it|tlh) echo "$MISTRAL" ;;
+    *)  echo "$MISTRAL" ;;
   esac
 }
 
@@ -107,17 +113,16 @@ cloud_modell() {
   esac
 }
 
-# Cloud-Quota-Fallback (429): mistral-small-4-119b laeuft lokal auf
-# diesem Rechner (Schleppi, Port 8081) und ist ueber den ModelHub
-# erreichbar. NUR fuer Sprachen einschalten, die es sauber beherrscht —
-# zh/ja/hi/ko/th/ar bleiben ohne Fallback (dort lieber abbrechen als
-# Murks eintragen). harvester.post_chat_completions wechselt bei einem
-# 429 einmalig aufs Fallback; das Kontingent bleibt geschont.
+# Cloud-Quota-Fallback (429): mistral-small-4-119b (Version 4) lokal auf
+# Schleppi, ueber ModelHub. NUR fuer Sprachen, die es sauber beherrscht —
+# zh/ja/hi/ko/th/ar bleiben ohne Fallback (lieber abbrechen als Murks).
+# tn gehoert zum Cloud+Small-4-Pfad. Niemals 3.2-24b. Ist Small-4 wegen
+# Flux/device_busy nicht ladbar, bleibt harvester in der Cloud.
 MISTRAL_SMALL=mistral-small-4-119b:schleppi
 fallback_fuer() {
   case "$1" in
-    de|en|es|fr|it|tr) echo "$MISTRAL_SMALL" ;;
-    *)                 echo "" ;;
+    de|en|es|fr|it|tr|tn) echo "$MISTRAL_SMALL" ;;
+    *)                    echo "" ;;
   esac
 }
 

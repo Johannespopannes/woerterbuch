@@ -47,6 +47,9 @@ Wörter und Bilder sind **unabhängige** Instances. Hängt Flux/gpuq, laufen Wö
 ### Gates / Timeouts
 
 - Words: Gate `model:mistral-large-4:cloud` (Cloud = immer grün).
+- Words-Modelle: Primär `mistral-large-4:cloud`; Quota-Fallback nur
+  `mistral-small-4-119b:schleppi` (de/en/es/fr/it/tr/**tn**). Niemals
+  `mistral-small-3.2-24b`. Ist Small-4 wegen Flux/GPU busy → in der Cloud bleiben.
 - Images: Gate `queue:icons-gpu` — blockiert, wenn Pending+Claimed ≥ Limit (Default 8).
 - Bild-Queue-Wait: Env `WB_GPUQ_WAIT_S` (Default 1800 s), plus Action-Timeout ~30 min.
 
