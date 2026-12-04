@@ -317,6 +317,12 @@ class LexemeAnalysisIn(BaseModel):
     source: str = Field(default="model-analysis", max_length=50)
 
 
+class LexemeRecheckIn(BaseModel):
+    form_id: int | None = None
+    reason: str = Field(default="", max_length=300)
+    source: str = Field(default="review-request", max_length=50)
+
+
 class DefinitionIn(BaseModel):
     definition: str = Field(min_length=1, max_length=1000)
 
@@ -793,6 +799,111 @@ def analyze_word_form(body: LexemeAnalysisIn, _=Depends(require_api_key)):
     except Exception:
         conn.rollback()
         raise
+    finally:
+        conn.close()
+
+
+@app.post("/entries/{entry_id}/recheck", status_code=202)
+def recheck_entry(entry_id: int, body: LexemeRecheckIn,
+                  _=Depends(require_api_key)):
+    """Bestehendes Lexem verlustfrei erneut in die reguläre Prüfung geben."""
+    conn = get_conn()
+    try:
+        lex = conn.execute(
+            "SELECT id, attrs FROM lexemes WHERE id = ?",
+            (entry_id,),
+        ).fetchone()
+        if not lex:
+            raise HTTPException(404, f"Eintrag {entry_id} nicht gefunden")
+        if body.form_id is not None:
+            linked = conn.execute(
+                "SELECT 1 FROM readings WHERE form_id = ? AND lexeme_id = ?",
+                (body.form_id, entry_id),
+            ).fetchone()
+            if not linked:
+                raise HTTPException(
+                    404,
+                    f"Wortform {body.form_id} ist nicht mit Lexem {entry_id} verknüpft",
+                )
+        attrs = _attrs(lex)
+        review_forms = attrs.get("review_form_ids") or []
+        if not isinstance(review_forms, list):
+            review_forms = []
+        if body.form_id is not None and body.form_id not in review_forms:
+            review_forms.append(body.form_id)
+        attrs["review_requested_at"] = now_str(0)
+        attrs["review_requested_reason"] = body.reason.strip()
+        attrs["review_requested_source"] = body.source
+        attrs["review_requested_count"] = int(attrs.get("review_requested_count") or 0) + 1
+        attrs["review_form_ids"] = review_forms
+        conn.execute(
+            "UPDATE lexemes SET status = 'provisional', attrs = ? WHERE id = ?",
+            (json.dumps(attrs, ensure_ascii=False), entry_id),
+        )
+        cur = conn.execute(
+            "UPDATE meanings SET status = 'provisional', source = ?"
+            " WHERE lexeme_id = ? AND status <> 'rejected'",
+            (body.source, entry_id),
+        )
+        conn.commit()
+        return {
+            "ok": True,
+            "entry_id": entry_id,
+            "form_id": body.form_id,
+            "meanings_marked": cur.rowcount,
+            "status": "provisional",
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/lexemes/recheck-queue")
+def lexemes_recheck_queue(
+    language: str = Query(min_length=2, max_length=8),
+    limit: int = Query(default=50, le=200),
+):
+    """Vorläufige oder erneut angeforderte Lexeme für die Bestandsprüfung."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT l.id AS entry_id, l.language, l.lemma, l.word_class,"
+            " l.status, l.source, l.attrs,"
+            " COALESCE((SELECT w.word FROM readings r"
+            "           JOIN word_forms w ON w.id = r.form_id"
+            "           WHERE r.lexeme_id = l.id ORDER BY r.id LIMIT 1),"
+            "          l.lemma) AS word,"
+            " COALESCE((SELECT d.text FROM lexeme_defs d"
+            "           WHERE d.lexeme_id = l.id AND d.lang = 'de' LIMIT 1),"
+            "          '') AS definition,"
+            " (SELECT COUNT(*) FROM readings r WHERE r.lexeme_id = l.id)"
+            "   AS reading_count,"
+            " (SELECT COUNT(*) FROM meanings m WHERE m.lexeme_id = l.id"
+            "   AND m.status <> 'rejected') AS meaning_count"
+            " FROM lexemes l"
+            " WHERE l.language = ? AND l.status = 'provisional'"
+            " ORDER BY l.id LIMIT ?",
+            (language.lower(), limit),
+        ).fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            attrs = _attrs(row)
+            item["review_requested_at"] = attrs.get("review_requested_at")
+            item["review_requested_reason"] = attrs.get("review_requested_reason")
+            item["review_requested_source"] = attrs.get("review_requested_source")
+            item["review_requested_count"] = attrs.get("review_requested_count", 0)
+            item["review_form_ids"] = attrs.get("review_form_ids") or []
+            item["forms"] = [
+                {"id": r["id"], "word": r["word"], "script": r["script"] or ""}
+                for r in conn.execute(
+                    "SELECT w.id, w.word, w.script"
+                    " FROM readings r JOIN word_forms w ON w.id = r.form_id"
+                    " WHERE r.lexeme_id = ? ORDER BY r.id",
+                    (row["entry_id"],),
+                ).fetchall()
+            ]
+            out.append(item)
+        return {"rows": out}
     finally:
         conn.close()
 
@@ -1502,7 +1613,9 @@ def definitions_audit_queue(limit: int = Query(default=50, le=200)):
             " w.word AS word, d.text AS text"
             " FROM lexeme_defs d"
             " JOIN lexemes l ON l.id = d.lexeme_id"
-            " JOIN word_forms w ON w.id = l.id"
+            " JOIN readings rw ON rw.id = (SELECT r0.id FROM readings r0"
+            "   WHERE r0.lexeme_id = l.id ORDER BY r0.id LIMIT 1)"
+            " JOIN word_forms w ON w.id = rw.form_id"
             " WHERE d.lang = 'de' AND d.source = 'legacy'"
             " ORDER BY d.lexeme_id LIMIT ?", (limit,)).fetchall()
         return {"rows": [dict(r) for r in rows]}
@@ -1700,7 +1813,9 @@ def senses_review_queue(
             " d.text, w.word, w.language"
             " FROM meanings m"
             " JOIN lexemes l ON l.id = m.lexeme_id"
-            " JOIN word_forms w ON w.id = l.id"
+            " JOIN readings rw ON rw.id = (SELECT r0.id FROM readings r0"
+            "   WHERE r0.lexeme_id = l.id ORDER BY r0.id LIMIT 1)"
+            " JOIN word_forms w ON w.id = rw.form_id"
             " LEFT JOIN meaning_definitions d ON d.meaning_id = m.id"
             "  AND d.lang = w.language"
             " WHERE w.language = ? AND m.status = 'provisional'"
@@ -1726,7 +1841,9 @@ def senses_image_queue(
             " d.text, w.word, w.language"
             " FROM meanings m"
             " JOIN lexemes l ON l.id = m.lexeme_id"
-            " JOIN word_forms w ON w.id = l.id"
+            " JOIN readings rw ON rw.id = (SELECT r0.id FROM readings r0"
+            "   WHERE r0.lexeme_id = l.id ORDER BY r0.id LIMIT 1)"
+            " JOIN word_forms w ON w.id = rw.form_id"
             " JOIN meaning_definitions d ON d.meaning_id = m.id"
             "  AND d.lang = w.language"
             " WHERE w.language = ? AND m.status = 'reviewed'"
@@ -1824,7 +1941,9 @@ def senses_queue(language: str = Query(min_length=2, max_length=8),
             "SELECT l.id AS id, w.word AS word, w.language AS language,"
             " d.text AS definition"
             " FROM lexemes l"
-            " JOIN word_forms w ON w.id = l.id"
+            " JOIN readings rw ON rw.id = (SELECT r0.id FROM readings r0"
+            "   WHERE r0.lexeme_id = l.id ORDER BY r0.id LIMIT 1)"
+            " JOIN word_forms w ON w.id = rw.form_id"
             " JOIN lexeme_defs d ON d.lexeme_id = l.id AND d.lang = 'de'"
             " WHERE w.language = ?"
             " AND NOT EXISTS (SELECT 1 FROM meanings m"
@@ -1852,7 +1971,9 @@ def senses_translate_queue(frm: str = Query(min_length=2, max_length=8,
             " l.id AS entry_id, w.word AS word, w.language AS language"
             " FROM meanings m"
             " JOIN lexemes l ON l.id = m.lexeme_id"
-            " JOIN word_forms w ON w.id = l.id"
+            " JOIN readings rw ON rw.id = (SELECT r0.id FROM readings r0"
+            "   WHERE r0.lexeme_id = l.id ORDER BY r0.id LIMIT 1)"
+            " JOIN word_forms w ON w.id = rw.form_id"
             " JOIN meaning_definitions sd ON sd.meaning_id = m.id"
             "  AND sd.lang = ?"
             " WHERE w.language = ?"
@@ -1860,7 +1981,9 @@ def senses_translate_queue(frm: str = Query(min_length=2, max_length=8,
             "  SELECT 1 FROM meaning_translations t"
             "  JOIN meanings tm ON tm.id = t.to_meaning_id"
             "  JOIN lexemes tl ON tl.id = tm.lexeme_id"
-            "  JOIN word_forms tw ON tw.id = tl.id"
+            "  JOIN readings tr ON tr.id = (SELECT r0.id FROM readings r0"
+            "    WHERE r0.lexeme_id = tl.id ORDER BY r0.id LIMIT 1)"
+            "  JOIN word_forms tw ON tw.id = tr.form_id"
             "  WHERE t.from_meaning_id = m.id AND tw.language = ?)"
             " ORDER BY m.id LIMIT ?",
             (frm.lower(), frm.lower(), to.lower(), limit)).fetchall()
@@ -1882,7 +2005,9 @@ def senses_etym_queue(language: str = Query(min_length=2, max_length=8),
             " w.word AS word, w.language AS language"
             " FROM meanings m"
             " JOIN lexemes l ON l.id = m.lexeme_id"
-            " JOIN word_forms w ON w.id = l.id"
+            " JOIN readings rw ON rw.id = (SELECT r0.id FROM readings r0"
+            "   WHERE r0.lexeme_id = l.id ORDER BY r0.id LIMIT 1)"
+            " JOIN word_forms w ON w.id = rw.form_id"
             " LEFT JOIN meaning_definitions sd ON sd.meaning_id = m.id"
             "  AND sd.lang = w.language"
             " WHERE w.language = ?"
@@ -1911,7 +2036,9 @@ def senses_def_queue(frm: str = Query(min_length=2, max_length=8,
             " w.word AS word, w.language AS language"
             " FROM meanings m"
             " JOIN lexemes l ON l.id = m.lexeme_id"
-            " JOIN word_forms w ON w.id = l.id"
+            " JOIN readings rw ON rw.id = (SELECT r0.id FROM readings r0"
+            "   WHERE r0.lexeme_id = l.id ORDER BY r0.id LIMIT 1)"
+            " JOIN word_forms w ON w.id = rw.form_id"
             " JOIN meaning_definitions sd ON sd.meaning_id = m.id"
             "  AND sd.lang = ?"
             " WHERE NOT EXISTS ("
@@ -2390,7 +2517,9 @@ def raten_next(request: Request, response: Response,
            "  AND li.is_main = 1) AS image,"
            " (SELECT COUNT(*) FROM ratings r WHERE r.lexeme_id = l.id "
            " AND r.kind = 'image') AS votes "
-           "FROM lexemes l JOIN readings rw ON rw.lexeme_id = l.id "
+           "FROM lexemes l JOIN readings rw"
+           " ON rw.id = (SELECT r0.id FROM readings r0"
+           "             WHERE r0.lexeme_id = l.id ORDER BY r0.id LIMIT 1) "
            "JOIN word_forms w ON w.id = rw.form_id "
            "WHERE EXISTS (SELECT 1 FROM lexeme_images li"
            " WHERE li.lexeme_id = l.id AND li.is_main = 1)")
@@ -2449,39 +2578,52 @@ def zufall(language: str = ""):
     Leere Sprache = beliebige Sprache."""
     conn = get_conn()
     try:
-        base = ("SELECT w.word, w.language,"
+        base = ("SELECT l.id,"
+                " COALESCE((SELECT w.word FROM readings r"
+                "           JOIN word_forms w ON w.id = r.form_id"
+                "           WHERE r.lexeme_id = l.id ORDER BY r.id LIMIT 1),"
+                "          l.lemma) AS word,"
+                " COALESCE((SELECT w.language FROM readings r"
+                "           JOIN word_forms w ON w.id = r.form_id"
+                "           WHERE r.lexeme_id = l.id ORDER BY r.id LIMIT 1),"
+                "          l.language) AS language,"
                 " (SELECT filename FROM lexeme_images li"
-                "  WHERE li.lexeme_id = w.id AND li.is_main = 1) AS image"
-                " FROM word_forms w"
+                "  WHERE li.lexeme_id = l.id AND li.is_main = 1) AS image"
+                " FROM lexemes l"
                 " WHERE EXISTS (SELECT 1 FROM lexeme_images li"
-                " WHERE li.lexeme_id = w.id AND li.is_main = 1)")
+                " WHERE li.lexeme_id = l.id AND li.is_main = 1)")
         if language:
             row = conn.execute(
-                base + " AND w.language = ? ORDER BY RANDOM() LIMIT 1",
+                base + " AND EXISTS (SELECT 1 FROM readings r"
+                "  JOIN word_forms w ON w.id = r.form_id"
+                "  WHERE r.lexeme_id = l.id AND w.language = ?)"
+                " ORDER BY RANDOM() LIMIT 1",
                 (language.lower(),)).fetchone()
         else:
             row = conn.execute(
                 base + " ORDER BY RANDOM() LIMIT 1").fetchone()
+        definition = _de_definition(conn, row["id"]) if row and row["id"] else None
     finally:
         conn.close()
     if not row:
         raise HTTPException(404, "Keine Einträge mit Bild in dieser Sprache")
     out = row_to_dict(row)
-    conn2 = get_conn()
-    try:
-        lex_id = _lexem_id_zu_form(conn2, out["word"], out["language"])
-        out["id"] = lex_id
-        out["definition"] = _de_definition(conn2, lex_id) if lex_id else None
-    finally:
-        conn2.close()
+    out["definition"] = definition
     return out
 
 
 def _lexem_id_zu_form(conn, word: str, language: str) -> int | None:
-    r = conn.execute(
-        "SELECT id FROM word_forms WHERE word = ? AND language = ?",
-        (word, language)).fetchone()
-    return r["id"] if r else None
+    form = _form_row(conn, word, language)
+    if not form:
+        return None
+    row = conn.execute(
+        "SELECT r.lexeme_id AS id FROM readings r"
+        " JOIN lexemes l ON l.id = r.lexeme_id"
+        " WHERE r.form_id = ? AND l.status <> 'candidate'"
+        " ORDER BY r.id LIMIT 1",
+        (form["id"],),
+    ).fetchone()
+    return row["id"] if row else None
 
 
 @app.post("/raten/pick")
@@ -2498,8 +2640,11 @@ def raten_pick(pick: PickIn):
     conn = get_conn()
     try:
         row = conn.execute(
-            "SELECT w.language, l.id AS lex_id FROM lexemes l"
-            " JOIN word_forms w ON w.id = l.id WHERE l.id = ?",
+            "SELECT COALESCE((SELECT w.language FROM readings r"
+            "                 JOIN word_forms w ON w.id = r.form_id"
+            "                 WHERE r.lexeme_id = l.id"
+            "                 ORDER BY r.id LIMIT 1), l.language) AS language,"
+            " l.id AS lex_id FROM lexemes l WHERE l.id = ?",
             (pick.entry_id,),
         ).fetchone()
         if not row:
@@ -2605,8 +2750,12 @@ def raten_move(move: MoveIn):
     conn = get_conn()
     try:
         row = conn.execute(
-            "SELECT l.id, w.language FROM lexemes l"
-            " JOIN word_forms w ON w.id = l.id WHERE l.id = ?",
+            "SELECT l.id,"
+            " COALESCE((SELECT w.language FROM readings r"
+            "           JOIN word_forms w ON w.id = r.form_id"
+            "           WHERE r.lexeme_id = l.id"
+            "           ORDER BY r.id LIMIT 1), l.language) AS language"
+            " FROM lexemes l WHERE l.id = ?",
             (move.entry_id,),
         ).fetchone()
         if not row:
@@ -2642,8 +2791,11 @@ def raten_moves(status: str = "offen", _=Depends(require_api_key)):
     conn = get_conn()
     try:
         rows = conn.execute(
-            "SELECT m.*, w.word AS from_word FROM image_moves m "
-            "JOIN word_forms w ON w.id = m.from_lexeme_id "
+            "SELECT m.*, COALESCE((SELECT w.word FROM readings r"
+            "                      JOIN word_forms w ON w.id = r.form_id"
+            "                      WHERE r.lexeme_id = m.from_lexeme_id"
+            "                      ORDER BY r.id LIMIT 1), '') AS from_word "
+            "FROM image_moves m "
             "WHERE m.status = ? ORDER BY m.id",
             (status,),
         ).fetchall()
@@ -2694,12 +2846,13 @@ def raten_resolve(move_id: int, body: ResolveIn,
             conn.execute(
                 "DELETE FROM ratings WHERE lexeme_id = ? AND image = ?",
                 (m["from_lexeme_id"], m["filename"]))
-            tgt = conn.execute(
-                "SELECT l.id FROM lexemes l JOIN word_forms w ON w.id = l.id"
-                " WHERE w.word = ? AND w.language = ?",
-                (m["target_word"], m["language"])).fetchone()
-            if not tgt:
-                raise HTTPException(404, "Zieleintrag nicht gefunden")
+            tgt_form = _form_row(conn, m["target_word"], m["language"])
+            if not tgt_form:
+                raise HTTPException(404, "Zielwortform nicht gefunden")
+            tgt_rows = _linked_lexeme_rows(conn, tgt_form["id"])
+            if len(tgt_rows) != 1:
+                raise HTTPException(409, "Zielwort ist nicht eindeutig analysiert")
+            tgt = {"id": tgt_rows[0]["id"]}
             conn.execute(
                 "INSERT OR IGNORE INTO lexeme_images (lexeme_id, filename)"
                 " VALUES (?, ?)", (tgt["id"], m["filename"]))
@@ -2733,7 +2886,9 @@ def raten_schlecht(min_votes: int = 2, _=Depends(require_api_key)):
             "SUM(CASE WHEN r.understood = 1 THEN 1 ELSE 0 END) AS ja, "
             "SUM(CASE WHEN r.understood = 0 THEN 1 ELSE 0 END) AS nein "
             "FROM ratings r JOIN lexemes l ON l.id = r.lexeme_id "
-            "JOIN word_forms w ON w.id = l.id "
+            "JOIN readings rw ON rw.id = (SELECT r0.id FROM readings r0"
+            "  WHERE r0.lexeme_id = l.id ORDER BY r0.id LIMIT 1) "
+            "JOIN word_forms w ON w.id = rw.form_id "
             "WHERE r.kind = 'image' "
             "GROUP BY r.lexeme_id "
             "HAVING nein > ja AND nein >= ? "
@@ -3206,7 +3361,9 @@ def stimmen():
                 for r in conn.execute(
                     "SELECT w.word,"
                     " (SELECT filename FROM lexeme_images li"
-                    "  WHERE li.lexeme_id = w.id AND li.is_main = 1) AS image"
+                    "  JOIN readings r2 ON r2.lexeme_id = li.lexeme_id"
+                    "  WHERE r2.form_id = w.id AND li.is_main = 1"
+                    "  ORDER BY r2.id LIMIT 1) AS image"
                     " FROM word_forms w WHERE w.language = ?"
                     " ORDER BY w.id LIMIT 4", (lang,)).fetchall()
             ]
@@ -3246,8 +3403,12 @@ def _vorwaermen_job(lang: str, voice: str | None) -> None:
         conn = get_conn()
         try:
             rows = conn.execute(
-                "SELECT w.id, w.word, l.id AS lex_id FROM word_forms w"
-                " JOIN lexemes l ON l.id = w.id WHERE w.language = ?",
+                "SELECT w.id, w.word,"
+                " (SELECT r.lexeme_id FROM readings r"
+                "  JOIN lexemes l ON l.id = r.lexeme_id"
+                "  WHERE r.form_id = w.id AND l.status <> 'candidate'"
+                "  ORDER BY r.id LIMIT 1) AS lex_id"
+                " FROM word_forms w WHERE w.language = ?",
                 (lang,)).fetchall()
         finally:
             conn.close()

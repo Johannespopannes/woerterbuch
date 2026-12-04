@@ -24,8 +24,22 @@ KEY = {"X-API-Key": API_KEY} if API_KEY else {}
 def _eintrag(word, lang="de"):
     r = client.post("/entries", json={"word": word, "language": lang},
                     headers=KEY)
-    assert r.status_code == 201, r.text
-    return r.json()["id"]
+    if r.status_code == 201:
+        return r.json()["id"]
+    assert r.status_code == 409, r.text
+    conn = db.get_conn()
+    try:
+        row = conn.execute(
+            "SELECT r.lexeme_id AS id FROM word_forms w"
+            " JOIN readings r ON r.form_id = w.id"
+            " WHERE w.word = ? AND w.language = ?"
+            " ORDER BY r.id LIMIT 1",
+            (word, lang),
+        ).fetchone()
+        assert row is not None
+        return row["id"]
+    finally:
+        conn.close()
 
 
 def test_wortdaten_bundle_struktur():
@@ -262,6 +276,92 @@ def test_formen_batch_nutzt_lesart_statt_id_gleichheit():
     assert bundle["lexemes"][0]["id"] == lex_id
     assert bundle["lexemes"][0]["lemma"] == "NeuLemma"
     assert bundle["lexemes"][0]["attrs"]["form"] == "Plural"
+
+
+def test_recheck_markiert_bestand_ohne_datenverlust():
+    r = client.post(
+        "/word-forms/batch",
+        json={"forms": [{"word": "RecheckwortNeu", "language": "de"}]},
+        headers=KEY)
+    assert r.status_code == 200, r.text
+    form = client.get(
+        "/word-forms", params={"language": "de", "prefix": "RecheckwortNeu"}
+    ).json()[0]
+    r = client.post(
+        "/lexemes/analyze",
+        json={"form_id": form["form_id"], "lemma": "RecheckwortNeu",
+              "word_class": "Substantiv",
+              "definition": "bestehende Wortebene",
+              "source": "test-analyse"},
+        headers=KEY)
+    assert r.status_code == 201, r.text
+    eid = r.json()["id"]
+    sid = client.post(
+        f"/entries/{eid}/senses",
+        json={"label": "Altdeutung", "word_class": "Substantiv"},
+        headers=KEY).json()["sense_id"]
+    client.put(
+        f"/senses/{sid}/definitions",
+        json={"lang": "de", "text": "bestehende Beschreibung"},
+        headers=KEY)
+    client.patch(
+        f"/senses/{sid}/review",
+        json={"valid": True, "label": "Altdeutung",
+              "word_class": "Substantiv",
+              "description": "bestehende Beschreibung"},
+        headers=KEY)
+    r = client.post(
+        f"/entries/{eid}/recheck",
+        json={"reason": "bestehende Zuordnung erneut prüfen",
+              "source": "test-recheck"},
+        headers=KEY)
+    assert r.status_code == 202, r.text
+    queue = client.get(
+        "/lexemes/recheck-queue",
+        params={"language": "de", "limit": 200},
+    ).json()["rows"]
+    row = next(x for x in queue if x["entry_id"] == eid)
+    assert row["review_requested_reason"] == "bestehende Zuordnung erneut prüfen"
+    assert row["review_requested_source"] == "test-recheck"
+    assert row["meaning_count"] == 1
+    senses = client.get(f"/entries/{eid}/senses").json()["senses"]
+    assert senses[0]["status"] == "provisional"
+    assert senses[0]["definitions"]["de"] == "bestehende Beschreibung"
+
+
+def test_bilder_neu_nutzt_lesart_statt_id_gleichheit():
+    r = client.post(
+        "/word-forms/batch",
+        json={"forms": [{"word": "BildAltpfad", "language": "de"}]},
+        headers=KEY)
+    assert r.status_code == 200, r.text
+    form = client.get(
+        "/word-forms", params={"language": "de", "prefix": "BildAltpfad"}
+    ).json()[0]
+    conn = db.get_conn()
+    try:
+        cur = conn.execute(
+            "INSERT INTO lexemes (language, lemma, source)"
+            " VALUES ('de', 'BildAltpfad', 'test')"
+        )
+        lex_id = cur.lastrowid
+        conn.execute(
+            "INSERT INTO readings (form_id, lexeme_id, source)"
+            " VALUES (?, ?, 'test')",
+            (form["form_id"], lex_id),
+        )
+        conn.execute(
+            "INSERT INTO lexeme_images (lexeme_id, filename, is_main)"
+            " VALUES (?, 'de-bildaltpfad.png', 1)",
+            (lex_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    rows = client.get("/bilder/neu", params={"limit": 30}).json()
+    row = next(x for x in rows if x["entry_id"] == lex_id)
+    assert row["word"] == "BildAltpfad"
+    assert row["language"] == "de"
 
 
 def test_wortform_und_lexem_ids_sind_unabhaengig():
