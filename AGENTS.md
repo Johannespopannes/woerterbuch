@@ -15,6 +15,15 @@ Cursor, Kimi und alle anderen Coding-Assistenten entwickeln die Produktionsmasch
 
 Coding-Assistent = Softwareentwicklung (implementiert, testet, deployt). Repository = Datenbank, API, Pipeline, Frontend, Ausführung auf dem Server. Die autonome Produktionspipeline (ModelHub, sprachliche Quellen, Bildgenerierung, Nutzerbewertungen) erzeugt, untersucht und korrigiert den kontinuierlich wachsenden Wörterbuchbestand.
 
+### Systemgrenzen
+
+- `prozess.tassekaffee.com` ist Scheduler und Dispatcher und entscheidet, wann Produktionsverfahren laufen.
+- `modelhub.tassekaffee.com` ist die zentrale Modellbereitstellung und Inferenzschnittstelle.
+- Supervisor und Modellinfrastruktur laden, entladen, starten und beenden Modelle und verwalten GPU- und RAM-Ressourcen.
+- `woerterbuch.tassekaffee.com` führt fachliche Produktionsverfahren aus, stellt Modellanfragen, verarbeitet Ergebnisse und speichert sie.
+- Cursor entwickelt nur das jeweils beauftragte Repository.
+- Eine nicht verfügbare Ressource ist ein regulärer Betriebszustand, kein Reparaturauftrag.
+
 ### Konsequenz
 
 Fehlt eine Bedeutung, ist eine Übersetzung falsch oder passt ein Bild nicht, wird das System so programmiert, dass es solche Fälle eigenständig erkennt und bearbeitet. Reguläre Produktionsprozesse dürfen gestartet und ihre Ergebnisse zur Funktionsprüfung untersucht werden. Die fachliche Arbeit selbst übernimmt der Assistent nicht.
@@ -66,6 +75,12 @@ Wörter und Bilder sind **unabhängige** Instances. Hängt Flux/gpuq, laufen Wö
 - Keine Pipeline-Inhalte fachlich umschreiben.
 - Keine Secrets und keine `.env` anfassen.
 - Flux und ModelHub nicht reparieren.
+- Keine Inferenzserver überwachen oder neu starten.
+- Keine fremden Modellprozesse beenden.
+- Keine Supervisor- oder ModelHub-Komponenten administrieren.
+- Keine GPU- oder RAM-Ressourcen selbst verwalten.
+- Die zentrale GPU-Queue nicht umgehen.
+- Keine eigenständigen Änderungen an der Modellinfrastruktur vornehmen.
 
 ### Beispiel
 
