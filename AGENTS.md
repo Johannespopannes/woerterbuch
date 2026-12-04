@@ -53,6 +53,28 @@ Checkout auf dem Pi: `/home/johannes/prozess`, HTTP **`127.0.0.1:8811`**).
 
 Wörter und Bilder sind **unabhängige** Instances. Hängt Flux/gpuq, laufen Wörter weiter.
 
+### CLI-Einstiege Bestandsaufarbeitung (für Prozess-Verantwortlichen)
+
+Diese Skripte/Modi existieren im Wörterbuch-Repo und können von `prozess`
+in `woerterbuch.words_cycle` (oder eigenen Actions) eingehängt werden.
+**Hier keine prozess-Änderungen** — nur Anforderung:
+
+| CLI | Queue / Zweck |
+|---|---|
+| `harvester.py --mode define` | unanalysierte Schreibweisen + Definitionslücken; Lemma ≠ Schreibweise |
+| `harvester.py --mode recheck` | `/lexemes/recheck-queue` |
+| `sense_review.py` | `/senses/review-queue` + `/senses/translation-review-queue` |
+| `sense_translate.py --from … --to …` | translate-queue + `/senses/translation-conflict-queue` |
+| `sense_etym.py` | etym-queue + `/senses/etym-conflict-queue` |
+| `example_reuse.py` | `/senses/example-queue` → reuse-entry |
+| `evidence_pass.py` | `/senses/evidence-queue` (Reuse/Recheck; Konflikte → link_conflict) |
+| `link_conflict_pass.py` | `/senses/link-conflict-queue` → `/links/resolve` (ohne etymologie) |
+| `split_candidate_pass.py` | `/lexemes/split-candidate-queue` → split oder recheck |
+| `image_harvester.py` | `/senses/image-queue` inkl. Bild-Reuse vor Render |
+
+Notfallkette `pi/pipeline.sh` ruft die Bestands-Pässe bereits mit auf;
+kanonische Orchestrierung bleibt `prozess`.
+
 ### Gates / Timeouts
 
 - Words: Gate `model:mistral-large-4:cloud` (Cloud = immer grün).

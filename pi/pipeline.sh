@@ -140,7 +140,10 @@ kette() {
   run sense_split.py --language "$lang" --limit 150 --batch 5
   run sense_review.py --language "$lang" --limit 100 --batch 5
   run example_reuse.py --language "$lang" --limit 100
+  run evidence_pass.py --language "$lang" --limit 100
   run sense_etym.py --language "$lang" --limit 80 --batch 5
+  run link_conflict_pass.py --language "$lang" --limit 40
+  run split_candidate_pass.py --language "$lang" --limit 20
   run source_links.py --language "$lang" --limit 400
   run audit_eu.py --language "$lang"
   run harvester.py --mode suggest --language "$lang" --letters all --rounds 1 --per-round 60 --delay 0.5
