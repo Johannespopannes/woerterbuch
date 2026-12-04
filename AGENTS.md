@@ -64,6 +64,7 @@ Einstieg: Root-CLI `prozess_client.py` bzw. Bibliothek `app.prozess_client`
 | `list-defs` / `ensure-defs` | `GET/POST /v1/process-definitions` |
 | `start-pass` / `start-def` | `POST /v1/process-definitions/{id}/start` |
 | `submit-pass` | `POST /v1/jobs` |
+| `run-sequence` | nacheinander `POST /v1/jobs` + Warten (Fachsequenz im Client) |
 | `job` / `list-jobs` | `GET /v1/jobs`, `GET /v1/jobs/{id}` |
 | `instance` | `GET /v1/process-instances/{id}` |
 
@@ -80,7 +81,13 @@ cd /home/johannes/woerterbuch
 .venv/bin/python prozess_client.py submit-pass probe --wait
 .venv/bin/python prozess_client.py submit-pass define --language de --limit 5
 .venv/bin/python prozess_client.py start-pass evidence --language de --limit 20
+.venv/bin/python prozess_client.py list-sequences
+.venv/bin/python prozess_client.py run-sequence inventory_light --language de --limit 3
+# oder ad-hoc: run-sequence example_reuse,evidence --language de --limit 3
 ```
+
+Fachliche Mehrpass-Abläufe liegen im Client (`SEQUENCE_CATALOG` /
+`run-sequence`), nicht als Multi-Action-Definition in prozess.
 
 `ensure-defs` legt persistierte Definitionen an (`woerterbuch.pass`,
 `woerterbuch.words`, `woerterbuch.images`, `woerterbuch.probe`) — **ohne**

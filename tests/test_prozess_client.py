@@ -12,10 +12,15 @@ def test_pass_argv_define_baut_interpreter_und_language():
     with patch.object(pc, "python_bin", return_value="/repo/.venv/bin/python"):
         with patch.object(pc, "repo_dir", return_value=pc.Path("/repo")):
             argv = pc.pass_argv("define", language="de", limit=5)
-    assert argv[:3] == ["/repo/.venv/bin/python", "-u", "harvester.py"]
-    assert "--mode" in argv and "define" in argv
-    assert argv[argv.index("--language") + 1] == "de"
-    assert argv[argv.index("--limit") + 1] == "5"
+    assert argv[0] == "/bin/bash"
+    assert argv[1] == "-lc"
+    shell = argv[2]
+    assert "harvester.py" in shell
+    assert "--mode" in shell and "define" in shell
+    assert "--language" in shell and "de" in shell
+    assert "--limit" in shell and "5" in shell
+    assert ". ./.env" in shell
+    assert "DICT_API_KEY" not in pc.pass_job_env()
 
 
 def test_build_pass_job_images_setzt_queue_gate_und_env():
@@ -96,3 +101,82 @@ def test_cli_health(monkeypatch, capsys):
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
     assert out["backend"] == "mysql"
+
+
+def test_resolve_sequence_katalog_und_kommaliste():
+    assert pc.resolve_sequence("inventory_light") == [
+        "example_reuse", "evidence",
+    ]
+    assert pc.resolve_sequence("example_reuse,evidence") == [
+        "example_reuse", "evidence",
+    ]
+    try:
+        pc.resolve_sequence("example_reuse,nope")
+        assert False, "sollte fehlschlagen"
+    except KeyError:
+        pass
+
+
+def test_run_pass_sequence_reicht_nacheinander_ein_und_wartet():
+    client = MagicMock()
+    submits = [
+        {"id": "j1", "status": "queued"},
+        {"id": "j2", "status": "queued"},
+    ]
+    finishes = [
+        {"job": {"id": "j1", "status": "completed", "detail": {
+            "result": {"rc": 0, "stdout_tail": "step1"}}}},
+        {"job": {"id": "j2", "status": "completed", "detail": {
+            "result": {"rc": 0, "stdout_tail": "step2"}}}},
+    ]
+
+    def fake_submit(**kwargs):
+        return submits.pop(0)
+
+    def fake_get(job_id):
+        return finishes.pop(0)
+
+    client.submit_job.side_effect = fake_submit
+    client.get_job.side_effect = fake_get
+
+    with patch.object(pc, "python_bin", return_value="/repo/.venv/bin/python"):
+        with patch.object(pc, "repo_dir", return_value=pc.Path("/repo")):
+            with patch.object(pc, "api_key", return_value="k"):
+                with patch.object(pc.time, "sleep", return_value=None):
+                    out = pc.run_pass_sequence(
+                        client,
+                        ["example_reuse", "evidence"],
+                        language="de",
+                        limit=2,
+                        wait_s=10,
+                    )
+    assert out["ok"] is True
+    assert [s["job_id"] for s in out["steps"]] == ["j1", "j2"]
+    assert client.submit_job.call_count == 2
+    # Zweiter Submit erst nach Abschluss des ersten (get_job wurde mind. 2× gerufen)
+    assert client.get_job.call_count == 2
+
+
+def test_run_pass_sequence_stoppt_bei_fehler():
+    client = MagicMock()
+    client.submit_job.side_effect = [
+        {"id": "j1"},
+        {"id": "j2"},
+    ]
+    client.get_job.return_value = {
+        "job": {"id": "j1", "status": "failed", "detail": {"result": {"rc": 1}}},
+        "result": {"outcome": "failed"},
+    }
+    with patch.object(pc, "python_bin", return_value="/repo/.venv/bin/python"):
+        with patch.object(pc, "repo_dir", return_value=pc.Path("/repo")):
+            with patch.object(pc, "api_key", return_value=None):
+                with patch.object(pc.time, "sleep", return_value=None):
+                    out = pc.run_pass_sequence(
+                        client,
+                        ["example_reuse", "evidence"],
+                        language="de",
+                        limit=1,
+                    )
+    assert out["ok"] is False
+    assert len(out["steps"]) == 1
+    assert client.submit_job.call_count == 1

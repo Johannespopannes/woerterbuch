@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import sys
 import time
 import urllib.error
@@ -135,6 +136,58 @@ PASS_CATALOG: dict[str, dict[str, Any]] = {
         "job_type": "woerterbuch.probe.echo",
     },
 }
+
+# Fachsequenzen im Wörterbuch-Client (nicht als Multi-Action in prozess).
+# Jeder Schritt = ein generischer Einzeljob; der Client wartet dazwischen.
+SEQUENCE_CATALOG: dict[str, dict[str, Any]] = {
+    "inventory_light": {
+        "passes": ["example_reuse", "evidence"],
+        "description": "Bestands-leicht: Beispiele wiederverwenden, dann Evidence",
+    },
+    "words_near": {
+        "passes": ["define", "recheck"],
+        "description": "Words-nah: definieren, dann Recheck-Queue",
+    },
+    "conflict_light": {
+        "passes": ["evidence", "link_conflict"],
+        "description": "Evidence, danach Link-Konflikte auflösen",
+    },
+}
+
+
+def resolve_sequence(name_or_passes: str) -> list[str]:
+    """Sequenzname aus Katalog oder Komma-Liste `a,b,c` → Pass-Namen."""
+    key = (name_or_passes or "").strip()
+    if not key:
+        raise ValueError("leere Sequenz")
+    if key in SEQUENCE_CATALOG:
+        return list(SEQUENCE_CATALOG[key]["passes"])
+    if "," in key:
+        passes = [p.strip() for p in key.split(",") if p.strip()]
+    else:
+        passes = [key]
+    unknown = [p for p in passes if p not in PASS_CATALOG]
+    if unknown:
+        raise KeyError(f"unbekannte Passes: {unknown}")
+    return passes
+
+
+def pass_job_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Nicht-geheime Job-Env. Secrets kommen über `source .env` im Worker-Shell,
+    nicht ins persistierte Job-JSON."""
+    env: dict[str, str] = {
+        "DICT_API_URL": _env("DICT_API_URL", "http://127.0.0.1:8805"),
+        "MODEL_BASE_URL": _env(
+            "MODEL_BASE_URL", "https://modelhub.tassekaffee.com/v1"
+        ),
+        "MODEL_API_KEY": _env("MODEL_API_KEY", "dummy"),
+    }
+    if extra:
+        env.update({str(k): str(v) for k, v in extra.items()})
+    # Harte Absicherung: keine Keys in Job-Details speichern
+    for secret_key in ("DICT_API_KEY", "API_KEY", "PROZESS_API_KEY"):
+        env.pop(secret_key, None)
+    return env
 
 
 class ProzessClient:
@@ -308,22 +361,35 @@ def pass_argv(
     limit: int | None = None,
     extra_args: list[str] | None = None,
 ) -> list[str]:
-    """Baut argv für einen Katalog-Pass (inkl. Interpreter)."""
+    """Baut argv für einen Katalog-Pass (inkl. Interpreter).
+
+    Fachpasses laufen unter bash -lc mit `source .env` im Repo-cwd, damit
+    DICT_API_KEY nicht im Job-Payload (und damit in der Broker-DB) landet.
+    """
     if pass_name not in PASS_CATALOG:
         raise KeyError(f"unbekannter Pass: {pass_name}")
     meta = PASS_CATALOG[pass_name]
     if pass_name == "probe":
         return ["/bin/sh", "-lc", "printf woerterbuch-client-ok"]
-    argv = [python_bin(), "-u", *list(meta["argv_tail"])]
+    inner = [python_bin(), "-u", *list(meta["argv_tail"])]
     if meta.get("needs_language"):
         if not language:
             raise ValueError(f"Pass {pass_name} braucht --language")
-        argv.extend(["--language", language])
+        inner.extend(["--language", language])
     if limit is not None:
-        argv.extend(["--limit", str(limit)])
+        inner.extend(["--limit", str(limit)])
     if extra_args:
-        argv.extend(extra_args)
-    return argv
+        inner.extend(extra_args)
+    quoted = " ".join(shlex.quote(str(x)) for x in inner)
+    shell = (
+        "set -a; "
+        "[ -f .env ] && . ./.env; "
+        "set +a; "
+        "export DICT_API_URL=\"${DICT_API_URL:-http://127.0.0.1:8805}\"; "
+        "export DICT_API_KEY=\"${DICT_API_KEY:-${API_KEY:-}}\"; "
+        f"exec {quoted}"
+    )
+    return ["/bin/bash", "-lc", shell]
 
 
 def build_pass_job(
@@ -342,10 +408,8 @@ def build_pass_job(
         "argv": argv,
         "cwd": str(repo_dir()),
         "timeout_s": int(meta.get("timeout_s") or 1800),
+        "env": pass_job_env(dict(meta.get("extra_env") or {})),
     }
-    extra_env = dict(meta.get("extra_env") or {})
-    if extra_env:
-        payload["env"] = extra_env
     return {
         "job_type": meta["job_type"],
         "adapter": "subprocess_worker",
@@ -524,6 +588,77 @@ def wait_job(
     raise TimeoutError(f"Job {job_id} nicht terminal nach {timeout_s}s: {last}")
 
 
+def _job_id_from_submit(result: dict) -> str | None:
+    return result.get("id") or (result.get("job") or {}).get("id")
+
+
+def _job_ok(finished: dict) -> bool:
+    job = finished.get("job") or finished
+    status = job.get("status")
+    if status == "completed":
+        return True
+    if status == "completed_with_errors":
+        return True
+    return False
+
+
+def run_pass_sequence(
+    client: ProzessClient,
+    passes: list[str],
+    *,
+    language: str | None = None,
+    limit: int | None = None,
+    priority: int = 100,
+    wait_s: float = 900.0,
+    stop_on_failure: bool = True,
+) -> dict[str, Any]:
+    """Reicht Passes nacheinander als Einzeljobs ein und wartet je Schritt.
+
+    Fachliche Sequenz liegt im Wörterbuch-Client; prozess sieht nur Jobs.
+    """
+    steps: list[dict[str, Any]] = []
+    for pass_name in passes:
+        submitted = submit_pass_job(
+            client,
+            pass_name,
+            language=language,
+            limit=limit,
+            priority=priority,
+        )
+        jid = _job_id_from_submit(submitted)
+        step: dict[str, Any] = {
+            "pass": pass_name,
+            "submitted": submitted,
+            "job_id": jid,
+        }
+        if not jid:
+            step["ok"] = False
+            step["error"] = "no_job_id"
+            steps.append(step)
+            if stop_on_failure:
+                break
+            continue
+        finished = wait_job(client, jid, timeout_s=wait_s)
+        step["finished"] = finished
+        step["ok"] = _job_ok(finished)
+        job = finished.get("job") or {}
+        step["status"] = job.get("status")
+        detail = job.get("detail") or {}
+        step["result"] = detail.get("result") or (finished.get("result") or {}).get(
+            "result_payload"
+        )
+        steps.append(step)
+        if stop_on_failure and not step["ok"]:
+            break
+    return {
+        "sequence": passes,
+        "language": language,
+        "limit": limit,
+        "ok": all(s.get("ok") for s in steps) and len(steps) == len(passes),
+        "steps": steps,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--url", default=None, help="PROZESS_URL Override")
@@ -575,6 +710,26 @@ def main(argv: list[str] | None = None) -> int:
     p_jobs.add_argument("--status")
     p_jobs.add_argument("--limit", type=int, default=20)
 
+    sub.add_parser("list-sequences", help="Dokumentierte Fachsequenzen listen")
+
+    p_seq = sub.add_parser(
+        "run-sequence",
+        help="Fachsequenz: Passes nacheinander als Jobs einreichen und abwarten",
+    )
+    p_seq.add_argument(
+        "sequence",
+        help="Katalogname (inventory_light, words_near, …) oder Komma-Liste",
+    )
+    p_seq.add_argument("--language")
+    p_seq.add_argument("--limit", type=int)
+    p_seq.add_argument("--priority", type=int, default=100)
+    p_seq.add_argument("--wait-s", type=float, default=900.0)
+    p_seq.add_argument(
+        "--continue-on-failure",
+        action="store_true",
+        help="Weitere Schritte trotz Fehler ausführen",
+    )
+
     args = ap.parse_args(argv)
     client = ProzessClient(url=args.url)
 
@@ -612,13 +767,42 @@ def main(argv: list[str] | None = None) -> int:
             priority=args.priority,
         )
         if args.wait:
-            jid = result.get("id") or (result.get("job") or {}).get("id")
+            jid = _job_id_from_submit(result)
             if not jid:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
                 return 2
             result = wait_job(client, jid, timeout_s=args.wait_s)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
+
+    if args.cmd == "list-sequences":
+        out = {
+            name: {
+                "passes": meta["passes"],
+                "description": meta.get("description", ""),
+            }
+            for name, meta in SEQUENCE_CATALOG.items()
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "run-sequence":
+        try:
+            passes = resolve_sequence(args.sequence)
+        except (KeyError, ValueError) as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        result = run_pass_sequence(
+            client,
+            passes,
+            language=args.language,
+            limit=args.limit,
+            priority=args.priority,
+            wait_s=args.wait_s,
+            stop_on_failure=not args.continue_on_failure,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 2
 
     if args.cmd == "start-pass":
         result = start_pass_process(
