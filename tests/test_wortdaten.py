@@ -392,3 +392,146 @@ def test_wortform_und_lexem_ids_sind_unabhaengig():
         headers=KEY)
     assert r.status_code == 201, r.text
     assert r.json()["id"] != form["form_id"]
+
+
+def test_form_reassign_haengt_lesart_und_audio_verlustfrei_um():
+    for wort in ("MergeQuelle", "MergeZiel"):
+        r = client.post(
+            "/word-forms/batch",
+            json={"forms": [{"word": wort, "language": "de"}]},
+            headers=KEY)
+        assert r.status_code == 200, r.text
+    source_form = client.get(
+        "/word-forms", params={"language": "de", "prefix": "MergeQuelle"}
+    ).json()[0]
+    target_form = client.get(
+        "/word-forms", params={"language": "de", "prefix": "MergeZiel"}
+    ).json()[0]
+    source = client.post(
+        "/lexemes/analyze",
+        json={"form_id": source_form["form_id"], "lemma": "MergeQuelle",
+              "word_class": "Substantiv", "definition": "Quelle",
+              "source": "test-analyse"},
+        headers=KEY).json()["id"]
+    target = client.post(
+        "/lexemes/analyze",
+        json={"form_id": target_form["form_id"], "lemma": "MergeZiel",
+              "word_class": "Substantiv", "definition": "Ziel",
+              "source": "test-analyse"},
+        headers=KEY).json()["id"]
+    conn = db.get_conn()
+    try:
+        reading = conn.execute(
+            "SELECT id FROM readings WHERE form_id = ? AND lexeme_id = ?",
+            (source_form["form_id"], source),
+        ).fetchone()
+        assert reading is not None
+        conn.execute(
+            "INSERT INTO pronunciations (reading_id, transcription, note, source)"
+            " VALUES (?, 'mɛʁgə', 'Test', 'test')",
+            (reading["id"],),
+        )
+        conn.execute(
+            "INSERT INTO reading_audio (reading_id, voice, length_scale, filename)"
+            " VALUES (?, 'thorsten', 1.0, 'de-mergequelle.wav')",
+            (reading["id"],),
+        )
+        conn.execute(
+            "INSERT INTO lexeme_forms (lexeme_id, form_id, cell)"
+            " VALUES (?, ?, ?)",
+            (source, source_form["form_id"], '["Numerus","Plural"]'),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    r = client.post(
+        f"/entries/{source}/forms/reassign",
+        json={"form_id": source_form["form_id"], "target_entry_id": target,
+              "reason": "Altzuordnung korrigieren", "source": "test-transfer"},
+        headers=KEY)
+    assert r.status_code == 202, r.text
+    reassigned_bundle = client.get(
+        "/wortdaten", params={"word": "MergeQuelle", "language": "de"}
+    ).json()
+    assert [lex["id"] for lex in reassigned_bundle["lexemes"]] == [target]
+    target_bundle = client.get(
+        "/wortdaten", params={"word": "MergeZiel", "language": "de"}
+    ).json()
+    assert [lex["id"] for lex in target_bundle["lexemes"]] == [target]
+    target_lex = reassigned_bundle["lexemes"][0]
+    assert target_lex["readings"][0]["pronunciations"][0]["transcription"] == "mɛʁgə"
+    assert target_lex["readings"][0]["audio"][0]["filename"] == "de-mergequelle.wav"
+    assert any(cell["word"] == "MergeQuelle" for cell in target_lex["paradigm"])
+    queue = client.get(
+        "/lexemes/recheck-queue", params={"language": "de", "limit": 200}
+    ).json()["rows"]
+    source_row = next(x for x in queue if x["entry_id"] == source)
+    target_row = next(x for x in queue if x["entry_id"] == target)
+    assert source_row["review_requested_reason"] == "Altzuordnung korrigieren"
+    assert target_row["review_requested_source"] == "test-transfer"
+    assert source_form["form_id"] in target_row["review_form_ids"]
+
+
+def test_sense_reassign_erhaelt_definitionen_und_bilder():
+    links = {}
+    for wort in ("SinnQuelle", "SinnZiel"):
+        r = client.post(
+            "/word-forms/batch",
+            json={"forms": [{"word": wort, "language": "de"}]},
+            headers=KEY)
+        assert r.status_code == 200, r.text
+        form = client.get(
+            "/word-forms", params={"language": "de", "prefix": wort}
+        ).json()[0]
+        links[wort] = client.post(
+            "/lexemes/analyze",
+            json={"form_id": form["form_id"], "lemma": wort,
+                  "word_class": "Substantiv", "definition": wort,
+                  "source": "test-analyse"},
+            headers=KEY).json()["id"]
+    source = links["SinnQuelle"]
+    target = links["SinnZiel"]
+    sid = client.post(
+        f"/entries/{source}/senses",
+        json={"label": "verschiebbarer Sinn", "word_class": "Substantiv"},
+        headers=KEY).json()["sense_id"]
+    client.put(
+        f"/senses/{sid}/definitions",
+        json={"lang": "de", "text": "bleibt erhalten"},
+        headers=KEY)
+    conn = db.get_conn()
+    try:
+        conn.execute(
+            "INSERT INTO lexeme_images (lexeme_id, filename, is_main)"
+            " VALUES (?, 'de-sinnquelle.png', 1)",
+            (source,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    r = client.post(
+        f"/senses/{sid}/images",
+        json={"filename": "de-sinnquelle.png", "assign": True},
+        headers=KEY)
+    assert r.status_code == 200, r.text
+    r = client.post(
+        f"/senses/{sid}/reassign",
+        json={"target_entry_id": target,
+              "reason": "Sinn gehoert zum anderen Lexem",
+              "source": "test-sense-transfer"},
+        headers=KEY)
+    assert r.status_code == 202, r.text
+    source_senses = client.get(f"/entries/{source}/senses").json()["senses"]
+    target_senses = client.get(f"/entries/{target}/senses").json()["senses"]
+    assert source_senses == []
+    assert len(target_senses) == 1
+    assert target_senses[0]["label"] == "verschiebbarer Sinn"
+    assert target_senses[0]["definitions"]["de"] == "bleibt erhalten"
+    assert target_senses[0]["images"] == ["de-sinnquelle.png"]
+    queue = client.get(
+        "/lexemes/recheck-queue", params={"language": "de", "limit": 200}
+    ).json()["rows"]
+    source_row = next(x for x in queue if x["entry_id"] == source)
+    target_row = next(x for x in queue if x["entry_id"] == target)
+    assert source_row["review_requested_source"] == "test-sense-transfer"
+    assert target_row["review_requested_reason"] == "Sinn gehoert zum anderen Lexem"
