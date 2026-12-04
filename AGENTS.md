@@ -53,11 +53,41 @@ Checkout auf dem Pi: `/home/johannes/prozess`, HTTP **`127.0.0.1:8811`**).
 
 Wörter und Bilder sind **unabhängige** Instances. Hängt Flux/gpuq, laufen Wörter weiter.
 
-### CLI-Einstiege Bestandsaufarbeitung (für Prozess-Verantwortlichen)
+### Client-Anbindung (Wörterbuch → prozess)
 
-Diese Skripte/Modi existieren im Wörterbuch-Repo und können von `prozess`
-in `woerterbuch.words_cycle` (oder eigenen Actions) eingehängt werden.
-**Hier keine prozess-Änderungen** — nur Anforderung:
+Einstieg: Root-CLI `prozess_client.py` bzw. Bibliothek `app.prozess_client`
+(stdlib-only). Nutzt die **generische** API:
+
+| Client-Befehl | prozess-Endpunkt |
+|---|---|
+| `health` | `GET /health` |
+| `list-defs` / `ensure-defs` | `GET/POST /v1/process-definitions` |
+| `start-pass` / `start-def` | `POST /v1/process-definitions/{id}/start` |
+| `submit-pass` | `POST /v1/jobs` |
+| `job` / `list-jobs` | `GET /v1/jobs`, `GET /v1/jobs/{id}` |
+| `instance` | `GET /v1/process-instances/{id}` |
+
+Umgebung (nur lesen): `PROZESS_URL` (Default `http://127.0.0.1:8811`),
+`PROZESS_API_KEY` bzw. Fallback `DICT_API_KEY` / `API_KEY` bzw. Wörterbuch-`.env`
+(wie `prozess/pi/run.sh`), `WB_REPO_DIR`, `WB_PYTHON`.
+
+Beispiele auf dem Pi:
+
+```bash
+cd /home/johannes/woerterbuch
+.venv/bin/python prozess_client.py health
+.venv/bin/python prozess_client.py ensure-defs
+.venv/bin/python prozess_client.py submit-pass probe --wait
+.venv/bin/python prozess_client.py submit-pass define --language de --limit 5
+.venv/bin/python prozess_client.py start-pass evidence --language de --limit 20
+```
+
+`ensure-defs` legt persistierte Definitionen an (`woerterbuch.pass`,
+`woerterbuch.words`, `woerterbuch.images`, `woerterbuch.probe`) — **ohne**
+Schedule, bis `--with-schedule` gesetzt wird. Fachketten bleiben argv auf
+Wörterbuch-Skripte (`subprocess_worker`), nicht im prozess-Quellcode.
+
+### CLI-Einstiege Bestandsaufarbeitung
 
 | CLI | Queue / Zweck |
 |---|---|
@@ -73,7 +103,7 @@ in `woerterbuch.words_cycle` (oder eigenen Actions) eingehängt werden.
 | `image_harvester.py` | `/senses/image-queue` inkl. Bild-Reuse vor Render |
 
 Notfallkette `pi/pipeline.sh` ruft die Bestands-Pässe bereits mit auf;
-kanonische Orchestrierung bleibt `prozess`.
+kanonische Disposition: Job/Process über `prozess_client.py`.
 
 ### Gates / Timeouts
 
@@ -87,9 +117,21 @@ kanonische Orchestrierung bleibt `prozess`.
 ### Bedienung (Pi)
 
 - Status-UI: `http://127.0.0.1:8811/v1/ui`
-- Manuell: `POST /v1/processes/woerterbuch.words/start` bzw. `…/woerterbuch.images/start`
-- Scheduler: alle ~5 min Event `schedule.tick`
-- Wahrheit Orchestrierung: Repo `C:\Repos\prozess.tassekaffee.com` / `AGENTS.md` dort
+- Manuell Start: `prozess_client.py start-def woerterbuch.words` (nach `ensure-defs`)
+  bzw. `POST /v1/process-definitions/{id}/start`
+- Scheduler in prozess: Tick ~5 min; Wörterbuch-Schedules nur mit
+  `ensure-defs --with-schedule` oder Version durch Prozess-Verantwortlichen
+- Wahrheit Engine: Repo `C:\Repos\prozess.tassekaffee.com` / `ARCHITECTURE.md`
+
+### Anforderung an den Prozess-Verantwortlichen
+
+1. Bestätigen/ergänzen, ob `woerterbuch.words` / `woerterbuch.images` als
+   **Multi-Action-Prozesse** (mehrere Passes pro Zyklus) modelliert werden
+   sollen — aktuell liefert der Client Ein-Action-Hüllen + Einzeljob-Submit.
+2. Schedule-Politik festlegen (every_ticks, Parallelitätsgrenzen) und ggf.
+   Definitionen versionieren — Client registriert Defaults ohne Autostart.
+3. Auth: `PROZESS_API_KEY` auf dem Pi für den Wörterbuch-User lesbar machen
+   (Wörterbuch liest nur; keine Secrets ins Repo).
 
 ### Nicht tun
 
