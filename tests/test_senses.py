@@ -461,10 +461,96 @@ def test_evidence_signals_gewichten_belegtypen():
     assert signals["link_kinds"]["dwds"] == 1
     assert signals["etymology_claim_count"] == 2
     assert signals["etymology_conflict"] is True
-    assert signals["supporting_link_count"] == 1
-    # Herkunftsclaims zählen stärker als allgemeine Belege, Konflikte
-    # mindern das Signal jedoch wieder.
+    assert signals["supporting_link_count"] == 0
+    assert signals["primary_evidence"] == 3
+    assert signals["review_classes"]["lexicon"]["active"] == 1
+    assert signals["review_classes"]["etymology"]["conflict"] is True
+    assert "etymologie" in signals["link_conflicts"]
+    assert signals["has_link_conflict"] is True
+    # Herkunfts-/Lexikonbelege zählen stärker; Konflikte mindern.
     assert signals["score"] >= 2
+
+
+def test_link_resolve_fuer_dwds_erhaelt_konkurrierende_claims():
+    eid = _eintrag("dwdsresolve", "de", "mehrdeutig")
+    sid = _sinn(eid, "Sinn mit DWDS-Konflikt")
+    for claim, url in (
+        ("Bedeutung A", "https://example.org/dwds-a"),
+        ("Bedeutung B", "https://example.org/dwds-b"),
+    ):
+        r = client.post(
+            f"/senses/{sid}/links",
+            json={"kind": "dwds", "url": url, "claim": claim, "source": "test"},
+            headers=KEY,
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["review_class"] == "lexicon"
+        assert r.json()["strength"] == "primary"
+    rows = client.get(
+        "/senses/link-conflict-queue",
+        params={"language": "de", "kind": "dwds", "limit": 50},
+    ).json()["rows"]
+    row = next(r for r in rows if r["sense_id"] == sid)
+    assert row["claim_count"] == 2
+    assert row["review_class"] == "lexicon"
+    senses = client.get(f"/entries/{eid}/senses").json()["senses"]
+    links = next(x for x in senses if x["id"] == sid)["links"]
+    accepted = next(x for x in links if x["claim"] == "Bedeutung A")
+    r = client.post(
+        f"/senses/{sid}/links/resolve",
+        json={"kind": "dwds", "accepted_link_id": accepted["id"],
+              "note": "DWDS-Hauptlesart", "source": "test-resolve"},
+        headers=KEY,
+    )
+    assert r.status_code == 202, r.text
+    body = r.json()
+    assert body["kind"] == "dwds"
+    assert body["demoted"] == 1
+    assert body["evidence_signals"]["link_families"]["dwds"]["conflict"] is False
+    assert body["evidence_signals"]["link_families"]["dwds"]["resolved"] is True
+    senses = client.get(f"/entries/{eid}/senses").json()["senses"]
+    links = next(x for x in senses if x["id"] == sid)["links"]
+    by_claim = {x["claim"]: x for x in links}
+    assert by_claim["Bedeutung A"]["kind"] == "dwds"
+    assert by_claim["Bedeutung A"]["status"] == "accepted"
+    assert by_claim["Bedeutung B"]["kind"] == "dwds-alt"
+    assert by_claim["Bedeutung B"]["status"] == "contested"
+    rows = client.get(
+        "/senses/link-conflict-queue",
+        params={"language": "de", "kind": "dwds", "limit": 50},
+    ).json()["rows"]
+    assert all(r["sense_id"] != sid for r in rows)
+    # *-alt darf nicht direkt geschrieben werden
+    bad = client.post(
+        f"/senses/{sid}/links",
+        json={"kind": "dwds-alt", "url": "https://example.org/x",
+              "claim": "illegal", "source": "test"},
+        headers=KEY,
+    )
+    assert bad.status_code == 400
+
+
+def test_evidence_queue_priorisiert_konflikte():
+    eid = _eintrag("evidkonflikt", "de", "x")
+    sid = _sinn(eid, "Konflikt")
+    for claim, url in (
+        ("Lesart 1", "https://example.org/wik1"),
+        ("Lesart 2", "https://example.org/wik2"),
+    ):
+        assert client.post(
+            f"/senses/{sid}/links",
+            json={"kind": "wiktionary", "url": url, "claim": claim,
+                  "source": "test"},
+            headers=KEY,
+        ).status_code == 200
+    rows = client.get(
+        "/senses/evidence-queue",
+        params={"language": "de", "conflicts_only": True, "limit": 100},
+    ).json()["rows"]
+    row = next(r for r in rows if r["sense_id"] == sid)
+    assert row["evidence_signals"]["has_link_conflict"] is True
+    assert "wiktionary" in row["evidence_signals"]["link_conflicts"]
+    assert row["evidence_signals"]["review_classes"]["dictionary"]["conflict"]
 
 
 def test_evidence_queue_zeigt_schwaechere_sinne():
