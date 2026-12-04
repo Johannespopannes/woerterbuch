@@ -342,6 +342,28 @@ PROMPT_DEFINE = (
     "Wörter: {words}"
 )
 
+# Schreibweise ≠ Lemma: Flexionsformen dürfen nicht als Grundform behauptet
+# werden (Häuser → Haus, went → go).
+PROMPT_ANALYZE = (
+    "Untersuche die folgenden {lang} SCHREIBWEISEN sprachlich. "
+    "Für jede Schreibweise nenne die Grundform (lemma), die Wortart und "
+    "eine kurze Definition (höchstens 15 Wörter). "
+    "Schreibweise und Lemma sind oft verschieden — setze sie nicht gleich. "
+    "Antworte NUR mit einem JSON-Objekt der Form "
+    '{{"Schreibweise":{{"lemma":"...","wortart":"...","definition":"..."}}}}.\n'
+    "Schreibweisen: {words}"
+)
+
+PROMPT_RECHECK = (
+    "Prüfe vorläufige Lexeme. Zu jeder Nummer siehst du bisherige Grundform, "
+    "Wortart und verknüpfte Schreibweisen. Korrigiere lemma/wortart nur wenn "
+    "sprachlich nötig; sonst ok=true belassen. Schreibweise ist nicht "
+    "automatisch das Lemma. Antworte NUR JSON: "
+    '{{"1":{{"lemma":"...","wortart":"...","ok":true}},'
+    '"2":{{"lemma":"...","wortart":"...","ok":false}}}}.\n\n'
+    "{zeilen}"
+)
+
 # ---------- Startbestand (Seeds) ----------
 
 SEEDS = {
@@ -608,9 +630,60 @@ def parse_definitions(raw: str) -> dict[str, str]:
             return {}
     if not isinstance(obj, dict):
         return {}
-    return {str(k).strip(): str(v).strip()
-            for k, v in obj.items()
-            if str(k).strip() and str(v).strip()}
+    out: dict[str, str] = {}
+    for k, v in obj.items():
+        key = str(k).strip()
+        if not key:
+            continue
+        if isinstance(v, dict):
+            text = str(v.get("definition") or v.get("text") or "").strip()
+        else:
+            text = str(v).strip()
+        if text:
+            out[key] = text
+    return out
+
+
+def parse_analysis(raw: str) -> dict[str, dict]:
+    """JSON {Schreibweise: {lemma, wortart, definition}} parsen."""
+    raw = raw.strip()
+    raw = re.sub(r"^```(json)?|```$", "", raw, flags=re.MULTILINE).strip()
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+        if not m:
+            return {}
+        try:
+            obj = json.loads(m.group(0))
+        except json.JSONDecodeError:
+            return {}
+    if not isinstance(obj, dict):
+        return {}
+    out: dict[str, dict] = {}
+    for k, v in obj.items():
+        key = str(k).strip()
+        if not key:
+            continue
+        if isinstance(v, dict):
+            lemma = str(v.get("lemma") or "").strip()
+            wortart = str(v.get("wortart") or v.get("word_class") or "").strip()
+            definition = str(
+                v.get("definition") or v.get("text") or ""
+            ).strip()
+        elif isinstance(v, str) and v.strip():
+            # Fallback: alte reine Definitionsantwort — Lemma bleibt offen.
+            lemma, wortart, definition = "", "", v.strip()
+        else:
+            continue
+        if not definition:
+            continue
+        out[key] = {
+            "lemma": lemma or key,
+            "wortart": wortart,
+            "definition": definition,
+        }
+    return out
 
 
 DICT_API_KEY = os.environ.get("DICT_API_KEY")  # für POST/DELETE an die API
@@ -667,6 +740,20 @@ def api_patch(path: str, payload: dict):
             last = e
             time.sleep(2 * attempt)
     raise last
+
+
+def api_delete(path: str):
+    headers = {}
+    if DICT_API_KEY:
+        headers["X-API-Key"] = DICT_API_KEY
+    req = urllib.request.Request(
+        f"{DICT_API_URL}{path}",
+        headers=headers,
+        method="DELETE",
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        raw = resp.read()
+        return json.loads(raw) if raw else {"ok": True}
 
 
 def letter_words(language: str, letter: str) -> list[str]:
@@ -885,13 +972,56 @@ def harvest_gap(language, letters, max_rounds, per_round, temperature, delay, pa
                 break
 
 
+def _analyze_batch(batch: list[dict], lang: str, temperature: float,
+                   depth: int = 0) -> int:
+    """Unanalysierte Schreibweisen mit Lemma≠Wort und Definition begründen."""
+    words = [e["word"] for e in batch]
+    language = batch[0].get("language", "") if batch else ""
+    try:
+        analyses = parse_analysis(chat(
+            _with_script(
+                PROMPT_ANALYZE.format(lang=lang, words=", ".join(words)),
+                language),
+            temperature))
+    except Exception as e:
+        if len(batch) > 5 and depth < 3:
+            half = len(batch) // 2
+            print(f"  Analyse-Batch {len(batch)} fehlgeschlagen ({e}) — teile",
+                  file=sys.stderr)
+            return (_analyze_batch(batch[:half], lang, temperature, depth + 1)
+                    + _analyze_batch(batch[half:], lang, temperature, depth + 1))
+        print(f"  Analyse-Batch-Fehler ({len(batch)}): {e}", file=sys.stderr)
+        return 0
+    added = 0
+    for e in batch:
+        info = analyses.get(e["word"])
+        if not info:
+            continue
+        definition = info["definition"]
+        if len(definition) > 1000:
+            continue
+        lemma = (info.get("lemma") or "").strip() or e["word"]
+        wortart = (info.get("wortart") or "").strip()
+        try:
+            api_post("/lexemes/analyze", {
+                "form_id": e["form_id"],
+                "lemma": lemma,
+                "word_class": wortart,
+                "definition": definition,
+                "source": f"model-analysis:{MODEL_NAME}",
+            })
+            added += 1
+        except Exception as e2:
+            print(f"  {e['word']!r}: Analyse-Fehler: {e2}", file=sys.stderr)
+    return added
+
+
 def _define_batch(batch: list[dict], lang: str, temperature: float,
                   depth: int = 0) -> int:
-    """Definiert einen Batch in einem Modellaufruf.
+    """Definiert bereits analysierte Einträge in einem Modellaufruf.
 
-    Schlägt der Aufruf oder das JSON-Parsen fehl, wird der Batch halbiert
-    und erneut versucht (bis Tiefe 3) — große Blöcke verlieren so bei
-    einem einzelnen Fehler nicht gleich alle Wörter.
+    Unanalysierte Schreibweisen gehören in `_analyze_batch` — dort wird
+    Lemma getrennt von der Schreibweise ermittelt.
     """
     words = [e["word"] for e in batch]
     try:
@@ -915,15 +1045,10 @@ def _define_batch(batch: list[dict], lang: str, temperature: float,
         if not d or len(d) > 1000:
             continue
         try:
-            if e.get("analyzed", 1):
-                api_patch(f"/entries/{e['id']}", {"definition": d})
-            else:
-                api_post("/lexemes/analyze", {
-                    "form_id": e["form_id"],
-                    "lemma": e["word"],
-                    "definition": d,
-                    "source": f"model-analysis:{MODEL_NAME}",
-                })
+            entry_id = e.get("id") or e.get("entry_id")
+            if entry_id is None:
+                continue
+            api_patch(f"/entries/{entry_id}", {"definition": d})
             added += 1
         except Exception as e2:
             print(f"  {e['word']!r}: PATCH-Fehler: {e2}", file=sys.stderr)
@@ -932,31 +1057,14 @@ def _define_batch(batch: list[dict], lang: str, temperature: float,
 
 def harvest_define(language: str, batch_size: int, delay: float,
                    temperature: float = 0.3, limit: int = 0) -> None:
-    """Definitionen für alle Einträge ohne definition nachrüsten.
+    """Unanalysierte Schreibweisen analysieren und Lexeme ohne Definition füllen.
 
-    Holt die undefinierten Einträge einmalig als Snapshot (seitenweise) und
-    definiert sie in Batches — ein Modellaufruf pro batch_size Wörter,
-    ein PATCH pro Wort. Bereits definierte Einträge werden nie angefasst.
+    Reihenfolge: zuerst offene Wortformen (mit Lemma-Analyse), danach
+    bereits analysierte Einträge ohne Definition. Schreibweise wird nicht
+    als Lemma gesetzt.
     """
     lang = LANG_NAMES.get(language, f"{language}-Sprachige")
-    todo: list[dict] = []
-    offset = 0
-    while True:
-        page = api_get(
-            "/entries?" + urllib.parse.urlencode({
-                "language": language, "undefined": "true",
-                "limit": 1000, "offset": offset,
-            })
-        )
-        if not page:
-            break
-        todo += page
-        offset += len(page)
-    # Reine Schreibweisen werden erst durch diesen regulären
-    # Definitions-/Analyse-Schritt zu Lexemen und haben Vorrang vor
-    # bereits analysierten, aber noch definitionslosen Resten.
-    existing_without_definition = todo
-    todo = []
+    unanalyzed: list[dict] = []
     offset = 0
     while True:
         page = api_get(
@@ -967,21 +1075,135 @@ def harvest_define(language: str, batch_size: int, delay: float,
         )
         if not page:
             break
-        todo += page
+        unanalyzed += page
         offset += len(page)
-    todo += existing_without_definition
+    undefined: list[dict] = []
+    offset = 0
+    while True:
+        page = api_get(
+            "/entries?" + urllib.parse.urlencode({
+                "language": language, "undefined": "true",
+                "limit": 1000, "offset": offset,
+            })
+        )
+        if not page:
+            break
+        undefined += page
+        offset += len(page)
     if limit:
-        todo = todo[:limit]
-    print(f"{len(todo)} Einträge ohne Definition")
+        # Budget zuerst in die Analyse stecken.
+        if len(unanalyzed) >= limit:
+            unanalyzed = unanalyzed[:limit]
+            undefined = []
+        else:
+            undefined = undefined[: max(0, limit - len(unanalyzed))]
+    print(f"{len(unanalyzed)} unanalysierte Schreibweisen, "
+          f"{len(undefined)} Lexeme ohne Definition")
     total = 0
-    for i in range(0, len(todo), batch_size):
-        batch = todo[i:i + batch_size]
-        added = _define_batch(batch, lang, temperature)
+    for i in range(0, len(unanalyzed), batch_size):
+        batch = unanalyzed[i:i + batch_size]
+        added = _analyze_batch(batch, lang, temperature)
         total += added
-        print(f"Batch {i // batch_size + 1}: +{added} Definitionen "
-              f"({total}/{len(todo)})")
+        print(f"Analyse {i // batch_size + 1}: +{added} "
+              f"({min(i + batch_size, len(unanalyzed))}/{len(unanalyzed)})")
         time.sleep(delay)
-    print(f"define fertig: {total} von {len(todo)} definiert")
+    defined = 0
+    for i in range(0, len(undefined), batch_size):
+        batch = undefined[i:i + batch_size]
+        added = _define_batch(batch, lang, temperature)
+        defined += added
+        print(f"Define {i // batch_size + 1}: +{added} "
+              f"({min(i + batch_size, len(undefined))}/{len(undefined)})")
+        time.sleep(delay)
+    print(f"define fertig: {total} analysiert, {defined} Definitionen gesetzt")
+
+
+def harvest_recheck(language: str, limit: int = 50, batch_size: int = 8,
+                    delay: float = 0.4, temperature: float = 0.2) -> None:
+    """Vorläufige/Recheck-Lexeme über /lexemes/recheck-queue nachziehen."""
+    rows = api_get(
+        "/lexemes/recheck-queue?" + urllib.parse.urlencode({
+            "language": language, "limit": limit,
+        })
+    ).get("rows", [])
+    if not rows:
+        print(f"{language}: recheck-queue leer")
+        return
+    print(f"{language}: {len(rows)} Lexeme in recheck-queue", flush=True)
+    stats = {"ok": 0, "korrigiert": 0, "offen": 0}
+    for i in range(0, len(rows), batch_size):
+        chunk = rows[i:i + batch_size]
+        zeilen = []
+        for n, row in enumerate(chunk, 1):
+            forms = ", ".join(
+                f"{f.get('word')}" for f in (row.get("forms") or [])
+            ) or row.get("word") or ""
+            zeilen.append(
+                f"{n}. lemma={row.get('lemma') or ''}; "
+                f"wortart={row.get('word_class') or ''}; "
+                f"schreibweisen=[{forms}]; "
+                f"grund={row.get('review_requested_reason') or ''}"
+            )
+        try:
+            raw = chat(PROMPT_RECHECK.format(zeilen="\n".join(zeilen)),
+                       temperature)
+            try:
+                m = re.search(r"\{.*\}", raw, re.S)
+                obj = json.loads(m.group(0)) if m else {}
+            except Exception:
+                obj = {}
+        except Exception as e:
+            print(f"  Recheck-Batch fehlgeschlagen: {e}", file=sys.stderr)
+            stats["offen"] += len(chunk)
+            continue
+        formen_items = []
+        for n, row in enumerate(chunk, 1):
+            result = obj.get(str(n)) if isinstance(obj, dict) else None
+            if not isinstance(result, dict):
+                stats["offen"] += 1
+                continue
+            lemma = str(result.get("lemma") or row.get("lemma") or "").strip()
+            wortart = str(
+                result.get("wortart") or result.get("word_class")
+                or row.get("word_class") or ""
+            ).strip()
+            if not lemma:
+                stats["offen"] += 1
+                continue
+            changed = (
+                lemma != (row.get("lemma") or "")
+                or wortart != (row.get("word_class") or "")
+            )
+            word = row.get("word") or lemma
+            formen_items.append({
+                "word": word,
+                "language": language,
+                "lemma": lemma,
+                "form": wortart or "Grundform",
+            })
+            if changed:
+                stats["korrigiert"] += 1
+            else:
+                stats["ok"] += 1
+            # Sensible Nachprüfung: wieder in die reguläre Sense-Review geben.
+            try:
+                api_post(f"/entries/{row['entry_id']}/recheck", {
+                    "reason": "recheck-pass:" + (
+                        "lemma-korrigiert" if changed else "bestaetigt"
+                    ),
+                    "source": f"harvester-recheck:{MODEL_NAME}"[:50],
+                })
+            except Exception as e2:
+                print(f"  recheck {row['entry_id']}: {e2}", file=sys.stderr)
+        if formen_items:
+            try:
+                api_post("/formen/batch", {"items": formen_items})
+            except Exception as e3:
+                print(f"  formen/batch: {e3}", file=sys.stderr)
+        print(f"  {min(i + batch_size, len(rows))}/{len(rows)}: {stats}",
+              flush=True)
+        time.sleep(delay)
+    print(f"{language} recheck fertig: {stats}")
 
 
 def seed(language: str) -> None:
@@ -1035,8 +1257,11 @@ def parse_letters(spec: str) -> list[str]:
 def main() -> None:
     ap = argparse.ArgumentParser(
         description="Wörter aus einem LLM in die Wörterbuch-API harvesten")
-    ap.add_argument("--mode", choices=["free", "suggest", "gap", "define"],
-                    default="suggest")
+    ap.add_argument(
+        "--mode",
+        choices=["free", "suggest", "gap", "define", "recheck"],
+        default="suggest",
+    )
     ap.add_argument("--language", default="de")
     ap.add_argument("--letters", default="a-z", help="'a-z', 'a-f', 'all', 'ä,ö,ü,ß'")
     ap.add_argument("--rounds", type=int, default=3, help="Runden pro Buchstabe (gap/suggest: Abbruch bei 0 neu)")
@@ -1058,6 +1283,18 @@ def main() -> None:
         print(f"Modus: define | Modell: {MODEL_NAME} @ {MODEL_BASE_URL}")
         harvest_define(args.language, args.per_round, args.delay,
                        limit=args.limit)
+        print(f"\nFertig. DB-Stand: {api_get('/stats')}")
+        return
+
+    if args.mode == "recheck":
+        print(f"Modus: recheck | Modell: {MODEL_NAME} @ {MODEL_BASE_URL}")
+        harvest_recheck(
+            args.language,
+            limit=args.limit or 50,
+            batch_size=min(args.per_round, 10),
+            delay=args.delay,
+            temperature=min(args.temperature, 0.3),
+        )
         print(f"\nFertig. DB-Stand: {api_get('/stats')}")
         return
 

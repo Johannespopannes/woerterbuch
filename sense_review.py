@@ -41,25 +41,14 @@ def pruefen(model: str, rows: list[dict]) -> dict:
     return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--language", required=True)
-    ap.add_argument("--limit", type=int, default=100)
-    ap.add_argument("--batch", type=int, default=5)
-    ap.add_argument("--delay", type=float, default=0.5)
-    ap.add_argument("--model", default=os.environ.get(
-        "MODEL_NAME", "mistral-large-4:cloud"))
-    args = ap.parse_args()
-    rows = api_get(
-        f"/senses/review-queue?language={args.language}&limit={args.limit}"
-    ).get("rows", [])
-    if not rows:
-        print(f"{args.language}: keine vorläufigen Bedeutungen zu prüfen")
-        return
+def _review_rows(model: str, rows: list[dict], batch: int, delay: float,
+                 source_prefix: str) -> dict:
     stats = {"reviewed": 0, "rejected": 0, "offen": 0}
-    for start in range(0, len(rows), args.batch):
-        chunk = rows[start:start + args.batch]
-        results = pruefen(args.model, chunk)
+    if not rows:
+        return stats
+    for start in range(0, len(rows), batch):
+        chunk = rows[start:start + batch]
+        results = pruefen(model, chunk)
         for index, row in enumerate(chunk, 1):
             result = results.get(str(index))
             if not result or not isinstance(result.get("valid"), bool):
@@ -68,18 +57,77 @@ def main() -> None:
             valid = result["valid"]
             api_patch(f"/senses/{row['sense_id']}/review", {
                 "valid": valid,
-                "label": str(result.get("label") or row["label"])[:200],
+                "label": str(result.get("label") or row.get("label") or "")[:200],
                 "word_class": str(
                     result.get("wortart") or row.get("word_class") or "")[:40],
                 "description": str(
-                    result.get("beschreibung") or row.get("text") or "")[:1000],
-                "source": f"sense-review:{args.model}"[:40],
+                    result.get("beschreibung")
+                    or row.get("text")
+                    or row.get("definition")
+                    or "")[:1000],
+                "source": f"{source_prefix}:{model}"[:40],
             })
             stats["reviewed" if valid else "rejected"] += 1
-        print(f"{min(start + args.batch, len(rows))}/{len(rows)}: {stats}",
+        print(f"{min(start + batch, len(rows))}/{len(rows)}: {stats}",
               flush=True)
-        time.sleep(args.delay)
-    print(f"{args.language}: Bedeutungsprüfung fertig: {stats}")
+        time.sleep(delay)
+    return stats
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--language", required=True)
+    ap.add_argument("--limit", type=int, default=100)
+    ap.add_argument("--batch", type=int, default=5)
+    ap.add_argument("--delay", type=float, default=0.5)
+    ap.add_argument("--model", default=os.environ.get(
+        "MODEL_NAME", "mistral-large-4:cloud"))
+    ap.add_argument(
+        "--queues",
+        default="review,translation-review",
+        help="Komma-Liste: review,translation-review",
+    )
+    args = ap.parse_args()
+    queues = {q.strip() for q in args.queues.split(",") if q.strip()}
+    total = {"reviewed": 0, "rejected": 0, "offen": 0}
+
+    if "review" in queues:
+        rows = api_get(
+            f"/senses/review-queue?language={args.language}&limit={args.limit}"
+        ).get("rows", [])
+        print(f"{args.language}: review-queue {len(rows)}", flush=True)
+        stats = _review_rows(
+            args.model, rows, args.batch, args.delay, "sense-review")
+        for k, v in stats.items():
+            total[k] += v
+
+    if "translation-review" in queues:
+        rows = api_get(
+            "/senses/translation-review-queue?"
+            f"language={args.language}&limit={args.limit}"
+        ).get("rows", [])
+        # Felder an das Review-Prompt anpassen.
+        for row in rows:
+            row.setdefault("text", row.get("definition") or "")
+            hints = row.get("source_hints") or []
+            if hints and not row.get("text"):
+                row["text"] = (
+                    f"Übersetzungsträger; Quellen: "
+                    + ", ".join(
+                        f"{h.get('language')}:{h.get('word')}" for h in hints[:3]
+                    )
+                )
+        print(f"{args.language}: translation-review-queue {len(rows)}",
+              flush=True)
+        stats = _review_rows(
+            args.model, rows, args.batch, args.delay, "translation-review")
+        for k, v in stats.items():
+            total[k] += v
+
+    if not any(total.values()):
+        print(f"{args.language}: keine vorläufigen Bedeutungen zu prüfen")
+        return
+    print(f"{args.language}: Bedeutungsprüfung fertig: {total}")
 
 
 if __name__ == "__main__":

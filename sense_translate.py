@@ -21,7 +21,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from harvester import api_get, api_post, post_chat_completions  # noqa
+from harvester import (  # noqa
+    api_delete, api_get, api_post, post_chat_completions,
+)
 
 DICT_API_URL = os.environ.get("DICT_API_URL", "http://127.0.0.1:8000")
 DICT_API_KEY = os.environ["DICT_API_KEY"]
@@ -150,13 +152,11 @@ def main() -> None:
 
     rows = api_get("/senses/translate-queue?" + urllib.parse.urlencode(
         {"from": frm, "to": to, "limit": a.limit})).get("rows", [])
-    if not rows:
-        print(f"{frm}->{to}: keine Sinne ohne Übersetzung")
-        return
     print(f"{frm}->{to}: {len(rows)} Sinne zu übersetzen via {a.model}",
           flush=True)
 
-    stat = {"verknuepft": 0, "fehlend": 0, "doppelt": 0, "mehrdeutig": 0}
+    stat = {"verknuepft": 0, "fehlend": 0, "doppelt": 0, "mehrdeutig": 0,
+            "konflikt_geloest": 0, "konflikt_offen": 0}
     for i in range(0, len(rows), a.batch):
         chunk = rows[i:i + a.batch]
         zeilen = [f"{r['word']} ({r['label']}): {str(r.get('text') or '')[:200]}"
@@ -202,6 +202,53 @@ def main() -> None:
         print(f"  {min(i + a.batch, len(rows))}/{len(rows)}: {stat}",
               flush=True)
         time.sleep(a.delay)
+
+    # Bestehende Konflikte / provisorische Zielsinne nachziehen.
+    conflicts = api_get(
+        "/senses/translation-conflict-queue?" + urllib.parse.urlencode({
+            "from": frm, "to": to, "limit": a.limit,
+        })
+    ).get("rows", [])
+    print(f"{frm}->{to}: translation-conflict-queue {len(conflicts)}",
+          flush=True)
+    for row in conflicts:
+        candidates = row.get("candidate_target_senses") or []
+        if len(candidates) <= 1 and row.get("target_status") != "provisional":
+            continue
+        chosen = sinn_einordnen(
+            {
+                "word": row.get("word"),
+                "label": row.get("label"),
+                "text": row.get("text"),
+            },
+            row["target_entry_id"],
+            a.model,
+        )
+        if chosen is None:
+            stat["konflikt_offen"] += 1
+            continue
+        if chosen == row.get("target_sense_id"):
+            # Bereits korrekt; provisorisches Ziel bleibt der Review-Queue.
+            if row.get("target_status") == "provisional":
+                stat["konflikt_offen"] += 1
+            continue
+        try:
+            api_delete(
+                f"/senses/{row['sense_id']}/translations/{row['target_entry_id']}"
+            )
+            api_post(
+                f"/senses/{row['sense_id']}/translations",
+                {
+                    "entry_id": row["target_entry_id"],
+                    "target_sense_id": chosen,
+                    "source": "conflict-resolve",
+                },
+            )
+            stat["konflikt_geloest"] += 1
+        except Exception:
+            stat["konflikt_offen"] += 1
+        time.sleep(a.delay)
+
     print(f"{frm}->{to} fertig: {stat}")
 
 

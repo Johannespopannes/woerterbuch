@@ -244,10 +244,9 @@ def main() -> None:
 
     rows = api_get(f"/senses/etym-queue?language={lang}&limit={a.limit}"
                    ).get("rows", [])
-    if not rows:
-        print(f"{lang}: Herkunftsbelegung — nichts zu tun")
-        return
     print(f"{lang}: {len(rows)} Sinne ohne Herkunftsbeleg", flush=True)
+    if not rows:
+        print(f"{lang}: Herkunftsbelegung — Queue leer, prüfe Konflikte")
 
     # Phase 1: Belegtexte sammeln (wiktionary-Herkunft/-Wortbildung, DWDS)
     ausschnitte = {}
@@ -262,7 +261,10 @@ def main() -> None:
           flush=True)
 
     # Phase 2+3: prüfen und belegen
-    stat = {"belegt": 0, "wortbildung": 0, "vermutung": 0, "ohne_beleg": 0}
+    stat = {
+        "belegt": 0, "wortbildung": 0, "vermutung": 0, "ohne_beleg": 0,
+        "konflikt_geloest": 0, "konflikt_offen": 0,
+    }
     seite = "https://{}.wiktionary.org/wiki/{}"
     for i in range(0, len(rows), a.batch):
         chunk = rows[i:i + a.batch]
@@ -302,6 +304,62 @@ def main() -> None:
         print(f"  {min(i + a.batch, len(rows))}/{len(rows)}: {stat}",
               flush=True)
         time.sleep(a.delay)
+
+    # Konkurrierende Herkunftsclaims nicht-destruktiv auflösen.
+    conflicts = api_get(
+        f"/senses/etym-conflict-queue?language={lang}&limit={a.limit}"
+    ).get("rows", [])
+    print(f"{lang}: etym-conflict-queue {len(conflicts)}", flush=True)
+    for row in conflicts:
+        claims = row.get("claims") or []
+        if len(claims) < 2:
+            continue
+        ausschnitt = ausschnitte.get(row["sense_id"])
+        if not ausschnitt:
+            texte = beleg_texte_holen(lang, row["word"])
+            ausschnitt = "\n---\n".join(t for t, _ in texte) if texte else ""
+        if not ausschnitt:
+            stat["konflikt_offen"] += 1
+            continue
+        liste = "\n".join(
+            f"- id={c.get('id')}: {c.get('claim')}" for c in claims
+        )
+        prompt = (
+            "Wähle genau einen Herkunftsclaim, der durch den Belegtext "
+            "gestützt wird. Antworte NUR JSON "
+            '{"accepted_link_id":ZAHL} oder {"accepted_link_id":null}.\n'
+            f"Wort: {row.get('word')}\nBelegtext: {ausschnitt[:1500]}\n"
+            f"Claims:\n{liste}"
+        )
+        body = {
+            "model": a.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 200,
+            "temperature": 0,
+        }
+        try:
+            r = post_chat_completions(
+                body, int(os.environ.get("MODEL_TIMEOUT", "180")))
+            out = r["choices"][0]["message"].get("content") or ""
+            m = re.search(r"\{.*\}", out, re.S)
+            data = json.loads(m.group(0)) if m else {}
+            accepted = data.get("accepted_link_id")
+            if accepted is None:
+                stat["konflikt_offen"] += 1
+                continue
+            api_post(
+                f"/senses/{row['sense_id']}/etymology/resolve",
+                {
+                    "accepted_link_id": int(accepted),
+                    "note": "etym-conflict-pass",
+                    "source": "etym-resolve",
+                },
+            )
+            stat["konflikt_geloest"] += 1
+        except Exception:
+            stat["konflikt_offen"] += 1
+        time.sleep(a.delay)
+
     print(f"{lang} fertig: {stat}")
 
 
