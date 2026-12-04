@@ -25,8 +25,23 @@ KEY = {"X-API-Key": API_KEY} if API_KEY else {}
 def _eintrag(word, lang="de", definition=None):
     r = client.post("/entries", json={"word": word, "language": lang},
                     headers=KEY)
-    assert r.status_code == 201, r.text
-    eid = r.json()["id"]
+    if r.status_code == 201:
+        eid = r.json()["id"]
+    else:
+        assert r.status_code == 409, r.text
+        conn = db.get_conn()
+        try:
+            row = conn.execute(
+                "SELECT r.lexeme_id AS id FROM word_forms w"
+                " JOIN readings r ON r.form_id = w.id"
+                " WHERE w.word = ? AND w.language = ?"
+                " ORDER BY r.id LIMIT 1",
+                (word, lang),
+            ).fetchone()
+            assert row is not None
+            eid = row["id"]
+        finally:
+            conn.close()
     if definition is not None:
         client.patch(f"/entries/{eid}",
                      json={"definition": definition}, headers=KEY)
@@ -106,16 +121,21 @@ def test_translate_queue():
     bench = _eintrag("bankbench", "en", "seat")
     client.post(f"/senses/{s1}/translations",
                 json={"entry_id": bench}, headers=KEY)
-    # Fachmodell: keine Obergrenze — der Sinn hat eine EN-Verbindung und
-    # ist damit raus aus der Queue (weitere Verbindungen bleiben möglich)
+    # Fachmodell: keine Obergrenze — der Sinn bleibt für weitere EN-Ziele
+    # regulär untersuchbar und meldet vorhandene Zielverbindungen mit.
     rows = client.get("/senses/translate-queue?from=de&to=en&limit=50"
                       ).json()["rows"]
-    assert all(r["sense_id"] != s1 for r in rows)
+    row = next(r for r in rows if r["sense_id"] == s1)
+    assert row["target_translation_count"] == 1
     # zweite Verbindung zu einem anderen EN-Wort bleibt erlaubt (201)
     corp = _eintrag("bankcorp", "en", "x")
     r = client.post(f"/senses/{s1}/translations",
                     json={"entry_id": corp}, headers=KEY)
     assert r.status_code == 201, r.text
+    rows = client.get("/senses/translate-queue?from=de&to=en&limit=50"
+                      ).json()["rows"]
+    row = next(r for r in rows if r["sense_id"] == s1)
+    assert row["target_translation_count"] == 2
 
 
 def test_word_class_und_approx():
@@ -169,6 +189,89 @@ def test_mehrfachuebersetzungen_pro_sinn():
     r = client.post(f"/senses/{sid}/translations",
                     json={"entry_id": ziele[0]}, headers=KEY)
     assert r.status_code == 409
+
+
+def test_translation_carrier_bleibt_in_translate_queue_sichtbar():
+    quelle = _eintrag("QueueQuelle", "de", "x")
+    sid = _sinn(quelle, "Sinn")
+    client.put(f"/senses/{sid}/definitions",
+               json={"lang": "de", "text": "Beschreibung"}, headers=KEY)
+    ziel = _eintrag("QueueTarget", "en", "x")
+    r = client.post(f"/senses/{sid}/translations",
+                    json={"entry_id": ziel, "source": "test"}, headers=KEY)
+    assert r.status_code == 201, r.text
+    rows = client.get("/senses/translate-queue?from=de&to=en&limit=200"
+                      ).json()["rows"]
+    row = next(r for r in rows if r["sense_id"] == sid)
+    assert row["target_translation_count"] == 1
+    assert row["provisional_target_count"] == 1
+
+
+def test_translation_anzeige_nutzt_lesart_statt_id_gleichheit():
+    r = client.post(
+        "/word-forms/batch",
+        json={"forms": [{"word": "QuelleSemantik", "language": "de"},
+                         {"word": "TargetSemantik", "language": "en"}]},
+        headers=KEY)
+    assert r.status_code == 200, r.text
+    de_form = client.get(
+        "/word-forms", params={"language": "de", "prefix": "QuelleSemantik"}
+    ).json()[0]
+    en_form = client.get(
+        "/word-forms", params={"language": "en", "prefix": "TargetSemantik"}
+    ).json()[0]
+    conn = db.get_conn()
+    try:
+        cur = conn.execute(
+            "INSERT INTO lexemes (language, lemma, source)"
+            " VALUES ('de', 'QuelleSemantik', 'test')"
+        )
+        de_lex = cur.lastrowid
+        conn.execute(
+            "INSERT INTO readings (form_id, lexeme_id, source)"
+            " VALUES (?, ?, 'test')",
+            (de_form["form_id"], de_lex),
+        )
+        de_sense = conn.execute(
+            "INSERT INTO meanings (lexeme_id, label, source)"
+            " VALUES (?, 'Sinn', 'test')",
+            (de_lex,),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO lexemes (language, lemma, source)"
+            " VALUES ('en', 'dummy-vorlauf', 'test')"
+        )
+        cur = conn.execute(
+            "INSERT INTO lexemes (language, lemma, source)"
+            " VALUES ('en', 'TargetLemma', 'test')"
+        )
+        en_lex = cur.lastrowid
+        assert en_lex != en_form["form_id"]
+        conn.execute(
+            "INSERT INTO readings (form_id, lexeme_id, source)"
+            " VALUES (?, ?, 'test')",
+            (en_form["form_id"], en_lex),
+        )
+        en_sense = conn.execute(
+            "INSERT INTO meanings (lexeme_id, label, source)"
+            " VALUES (?, 'target sense', 'test')",
+            (en_lex,),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO meaning_translations"
+            " (from_meaning_id, to_meaning_id, approx, source)"
+            " VALUES (?, ?, 0, 'test')",
+            (de_sense, en_sense),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    senses = client.get(f"/entries/{de_lex}/senses").json()["senses"]
+    trans = senses[0]["translations"]
+    assert trans[0]["entry_id"] == en_lex
+    assert trans[0]["target_sense_id"] == en_sense
+    assert trans[0]["word"] == "TargetSemantik"
+    assert trans[0]["language"] == "en"
 
 
 def test_sinn_loeschen_kaskadiert():

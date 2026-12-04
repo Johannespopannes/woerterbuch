@@ -127,6 +127,58 @@ def test_anhoeren_findet_audio_bei_getrennter_lexem_id():
     assert r.headers["content-type"].startswith("audio/wav")
 
 
+def test_anhoeren_kann_gezielt_lexemgebundenes_audio_waehlen():
+    r = client.post(
+        "/word-forms/batch",
+        json={"forms": [{"word": "MehrLesartAudio", "language": "de"}]},
+        headers=KEY,
+    )
+    assert r.status_code == 200, r.text
+    form = client.get(
+        "/word-forms", params={"language": "de", "prefix": "MehrLesartAudio"}
+    ).json()[0]
+    conn = db.get_conn()
+    try:
+        lex_ids = []
+        for lemma in ("MehrLesartAudio A", "MehrLesartAudio B"):
+            cur = conn.execute(
+                "INSERT INTO lexemes (language, lemma, source)"
+                " VALUES ('de', ?, 'test')",
+                (lemma,),
+            )
+            lex_id = cur.lastrowid
+            lex_ids.append(lex_id)
+            conn.execute(
+                "INSERT INTO readings (form_id, lexeme_id, source)"
+                " VALUES (?, ?, 'test')",
+                (form["form_id"], lex_id),
+            )
+        conn.execute(
+            "INSERT INTO reading_audio (reading_id, voice, length_scale, filename)"
+            " VALUES ((SELECT id FROM readings WHERE form_id = ? AND lexeme_id = ?),"
+            " ?, ?, ?)",
+            (form["form_id"], lex_ids[0], "thorsten", 1.0, "de-mla-a.wav"),
+        )
+        conn.execute(
+            "INSERT INTO reading_audio (reading_id, voice, length_scale, filename)"
+            " VALUES ((SELECT id FROM readings WHERE form_id = ? AND lexeme_id = ?),"
+            " ?, ?, ?)",
+            (form["form_id"], lex_ids[1], "thorsten", 1.0, "de-mla-b.wav"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    (_test_audio / "de-mla-a.wav").write_bytes(b"RIFF-a")
+    (_test_audio / "de-mla-b.wav").write_bytes(b"RIFF-b")
+    r = client.get(
+        "/anhoeren",
+        params={"word": "MehrLesartAudio", "language": "de",
+                "voice": "thorsten", "entry_id": lex_ids[1]},
+    )
+    assert r.status_code == 200
+    assert r.content == b"RIFF-b"
+
+
 def test_anhoeren_length_scale_validiert():
     wid = _eintrag("KatzeAudio", "de")
     r = client.get("/anhoeren",

@@ -455,6 +455,13 @@ def _head_form_for_lexeme(conn, lexeme_id: int):
     ).fetchone()
 
 
+def _entry_row_for_lexeme(conn, lexeme_id: int):
+    return conn.execute(
+        f"{_ENTRY_SELECT} WHERE l.id = ? ORDER BY rd0.id LIMIT 1",
+        (lexeme_id,),
+    ).fetchone()
+
+
 def _mark_lexemes_for_review(conn, lexeme_ids: list[int], reason: str,
                              source: str, form_ids: list[int] | None = None):
     """Bestehende Lexeme verlustfrei für erneute fachliche Prüfung markieren."""
@@ -626,23 +633,35 @@ def _create_entry(conn, word: str, language: str, definition: str | None,
         " VALUES (?, ?, ?, ?)",
         (word, language, source, script),
     )
-    new_id = cur.lastrowid
-    conn.execute(
-        "INSERT INTO lexemes (id, language, lemma, source)"
-        " VALUES (?, ?, ?, ?)",
-        (new_id, language, word, source),
-    )
+    form_id = cur.lastrowid
+    collision = conn.execute(
+        "SELECT id FROM lexemes WHERE id = ?", (form_id,)
+    ).fetchone()
+    if collision:
+        cur = conn.execute(
+            "INSERT INTO lexemes (language, lemma, source)"
+            " VALUES (?, ?, ?)",
+            (language, word, source),
+        )
+        lexeme_id = cur.lastrowid
+    else:
+        conn.execute(
+            "INSERT INTO lexemes (id, language, lemma, source)"
+            " VALUES (?, ?, ?, ?)",
+            (form_id, language, word, source),
+        )
+        lexeme_id = form_id
     conn.execute(
         "INSERT INTO readings (form_id, lexeme_id, source)"
-        " VALUES (?, ?, ?)", (new_id, new_id, source))
+        " VALUES (?, ?, ?)", (form_id, lexeme_id, source))
     conn.execute(
         "INSERT INTO lexeme_forms (lexeme_id, form_id, cell)"
-        " VALUES (?, ?, '')", (new_id, new_id))
+        " VALUES (?, ?, '')", (lexeme_id, form_id))
     if definition:
         conn.execute(
             "INSERT OR REPLACE INTO lexeme_defs (lexeme_id, lang, text, source)"
-            " VALUES (?, 'de', ?, ?)", (new_id, definition, source))
-    return new_id
+            " VALUES (?, 'de', ?, ?)", (lexeme_id, definition, source))
+    return lexeme_id
 
 
 @app.post("/entries", response_model=EntryOut, status_code=201)
@@ -1775,9 +1794,7 @@ def set_definition(entry_id: int, body: DefinitionIn,
                 " source) VALUES (?, 'de', ?, 'harvester')",
                 (entry_id, body.definition.strip()))
         conn.commit()
-        row = conn.execute(
-            f"{_ENTRY_SELECT} WHERE w.id = ?", (entry_id,)
-        ).fetchone()
+        row = _entry_row_for_lexeme(conn, entry_id)
         return _entry_from_row(conn, row)
     finally:
         conn.close()
@@ -1970,13 +1987,21 @@ def _senses_fuer_eintrag(conn, entry_id: int) -> list[dict]:
             "SELECT lang, text, source FROM meaning_definitions"
             " WHERE meaning_id = ?", (sid,)).fetchall()
         trans = conn.execute(
-            "SELECT m2.lexeme_id AS entry_id, w.word AS word,"
-            " w.language AS language, t.approx AS approx,"
+            "SELECT m2.lexeme_id AS entry_id,"
+            " COALESCE((SELECT w.word FROM readings r"
+            "           JOIN word_forms w ON w.id = r.form_id"
+            "           WHERE r.lexeme_id = m2.lexeme_id"
+            "           ORDER BY r.id LIMIT 1), l2.lemma) AS word,"
+            " COALESCE((SELECT w.language FROM readings r"
+            "           JOIN word_forms w ON w.id = r.form_id"
+            "           WHERE r.lexeme_id = m2.lexeme_id"
+            "           ORDER BY r.id LIMIT 1), l2.language) AS language,"
+            " t.to_meaning_id AS target_sense_id, t.approx AS approx,"
             " t.source AS source"
             " FROM meaning_translations t"
             " JOIN meanings m2 ON m2.id = t.to_meaning_id"
-            " JOIN word_forms w ON w.id = m2.lexeme_id"
-            " WHERE t.from_meaning_id = ? ORDER BY w.language, w.word",
+            " JOIN lexemes l2 ON l2.id = m2.lexeme_id"
+            " WHERE t.from_meaning_id = ? ORDER BY language, word",
             (sid,)).fetchall()
         links = conn.execute(
             "SELECT kind, url, claim, source FROM meaning_links"
@@ -2192,15 +2217,34 @@ def senses_translate_queue(frm: str = Query(min_length=2, max_length=8,
                            to: str = Query(min_length=2, max_length=8),
                            limit: int = Query(default=50, le=200)):
     """Bedeutungen mit Beschreibung in der Ausgangssprache, die noch KEINE
-    Übersetzungsverbindung zu einer Bedeutung eines Zielsprache-Wortes
-    haben. Keine Obergrenze mehr — jede Bedeutung darf beliebig viele
-    Übersetzungen tragen."""
+    Zielsprache-Verknüpfung haben müssen.
+
+    Auch Bedeutungen mit bereits vorhandenen Zielverbindungen bleiben in der
+    Queue, damit weitere passende Ziellexeme/-bedeutungen regulär untersucht
+    werden können. Die Antwort enthält Zählwerte für bereits bekannte Ziele.
+    """
     conn = get_conn()
     try:
         rows = conn.execute(
             "SELECT m.id AS sense_id, m.label AS label,"
             " m.word_class AS word_class, sd.text AS text,"
-            " l.id AS entry_id, w.word AS word, w.language AS language"
+            " l.id AS entry_id, w.word AS word, w.language AS language,"
+            " (SELECT COUNT(*) FROM meaning_translations t"
+            "  JOIN meanings tm ON tm.id = t.to_meaning_id"
+            "  JOIN lexemes tl ON tl.id = tm.lexeme_id"
+            "  WHERE t.from_meaning_id = m.id"
+            "    AND EXISTS (SELECT 1 FROM readings tr"
+            "      JOIN word_forms tw ON tw.id = tr.form_id"
+            "      WHERE tr.lexeme_id = tl.id AND tw.language = ?))"
+            "    AS target_translation_count,"
+            " (SELECT COUNT(*) FROM meaning_translations t"
+            "  JOIN meanings tm ON tm.id = t.to_meaning_id"
+            "  JOIN lexemes tl ON tl.id = tm.lexeme_id"
+            "  WHERE t.from_meaning_id = m.id AND tm.status = 'provisional'"
+            "    AND EXISTS (SELECT 1 FROM readings tr"
+            "      JOIN word_forms tw ON tw.id = tr.form_id"
+            "      WHERE tr.lexeme_id = tl.id AND tw.language = ?))"
+            "    AS provisional_target_count"
             " FROM meanings m"
             " JOIN lexemes l ON l.id = m.lexeme_id"
             " JOIN readings rw ON rw.id = (SELECT r0.id FROM readings r0"
@@ -2209,16 +2253,10 @@ def senses_translate_queue(frm: str = Query(min_length=2, max_length=8,
             " JOIN meaning_definitions sd ON sd.meaning_id = m.id"
             "  AND sd.lang = ?"
             " WHERE w.language = ?"
-            " AND NOT EXISTS ("
-            "  SELECT 1 FROM meaning_translations t"
-            "  JOIN meanings tm ON tm.id = t.to_meaning_id"
-            "  JOIN lexemes tl ON tl.id = tm.lexeme_id"
-            "  JOIN readings tr ON tr.id = (SELECT r0.id FROM readings r0"
-            "    WHERE r0.lexeme_id = tl.id ORDER BY r0.id LIMIT 1)"
-            "  JOIN word_forms tw ON tw.id = tr.form_id"
-            "  WHERE t.from_meaning_id = m.id AND tw.language = ?)"
-            " ORDER BY m.id LIMIT ?",
-            (frm.lower(), frm.lower(), to.lower(), limit)).fetchall()
+            " ORDER BY target_translation_count ASC,"
+            " provisional_target_count DESC, m.id LIMIT ?",
+            (to.lower(), to.lower(), frm.lower(), frm.lower(), limit)
+        ).fetchall()
         return {"rows": [dict(r) for r in rows]}
     finally:
         conn.close()
@@ -2320,12 +2358,15 @@ def _zielbedeutung_fuer_eintrag(conn, entry_id: int) -> int:
                  " Sinn explizit wählen")
     if len(ms) == 1:
         return ms[0]["id"]
-    w = conn.execute(
-        "SELECT word FROM word_forms WHERE id = ?", (entry_id,)).fetchone()
+    head = _head_form_for_lexeme(conn, entry_id)
+    lex = conn.execute(
+        "SELECT lemma FROM lexemes WHERE id = ?", (entry_id,)
+    ).fetchone()
     cur = conn.execute(
         "INSERT INTO meanings (lexeme_id, label, source, status)"
         " VALUES (?, ?, 'translation-carrier', 'provisional')",
-        (entry_id, (w["word"] if w else "")[:200]))
+        (entry_id, ((head["word"] if head else None)
+                    or (lex["lemma"] if lex else ""))[:200]))
     return cur.lastrowid
 
 
@@ -2480,27 +2521,24 @@ def set_word(entry_id: int, body: WordIn, _=Depends(require_api_key)):
     """
     conn = get_conn()
     try:
-        row = conn.execute(
-            "SELECT language FROM word_forms WHERE id = ?", (entry_id,)
-        ).fetchone()
-        if not row:
+        form = _head_form_for_lexeme(conn, entry_id)
+        if not form:
             raise HTTPException(404, f"Eintrag {entry_id} nicht gefunden")
         dup = conn.execute(
             "SELECT 1 FROM word_forms WHERE word = ? AND language = ?"
             " AND id != ?",
-            (body.word.strip(), row["language"], entry_id),
+            (body.word.strip(), form["language"], form["id"]),
         ).fetchone()
         if dup:
             raise HTTPException(
                 409, f"'{body.word.strip()}' existiert bereits "
-                     f"({row['language']}) — Zusammenfuehrung noetig")
+                     f"({form['language']}) — Zusammenfuehrung noetig")
         conn.execute(
             "UPDATE word_forms SET word = ? WHERE id = ?",
-            (body.word.strip(), entry_id),
+            (body.word.strip(), form["id"]),
         )
         conn.commit()
-        r2 = conn.execute(
-            f"{_ENTRY_SELECT} WHERE w.id = ?", (entry_id,)).fetchone()
+        r2 = _entry_row_for_lexeme(conn, entry_id)
         return _entry_from_row(conn, r2)
     except HTTPException:
         raise
@@ -3233,9 +3271,7 @@ def get_evidence(entry_id: int):
     """Alles, was zur Konfidenz eines Wortes beiträgt."""
     conn = get_conn()
     try:
-        row = conn.execute(
-            f"{_ENTRY_SELECT} WHERE w.id = ?", (entry_id,),
-        ).fetchone()
+        row = _entry_row_for_lexeme(conn, entry_id)
         if not row:
             raise HTTPException(404, f"Eintrag {entry_id} nicht gefunden")
         img = conn.execute(
@@ -3324,9 +3360,7 @@ def set_evidence(entry_id: int, body: EvidenceIn,
         conn.commit()
         if cur.rowcount == 0:
             raise HTTPException(404, f"Eintrag {entry_id} nicht gefunden")
-        row = conn.execute(
-            f"{_ENTRY_SELECT} WHERE w.id = ?", (entry_id,)
-        ).fetchone()
+        row = _entry_row_for_lexeme(conn, entry_id)
         return _entry_from_row(conn, row)
     finally:
         conn.close()
@@ -3423,36 +3457,52 @@ def _stimme_namen(lang: str, voice: str | None) -> str:
     return voice
 
 
-def _lesart_fuer(conn, form_id: int):
-    """Lesart (reading) einer Wortform — 1:1-Fall: (form, form)."""
+def _lesart_fuer(conn, form_id: int, lexeme_id: int | None = None):
+    """Lesart (reading) für Wortform bzw. konkrete Form+Lexem-Kombination."""
+    if lexeme_id is not None:
+        return conn.execute(
+            "SELECT id FROM readings WHERE form_id = ? AND lexeme_id = ?"
+            " ORDER BY id LIMIT 1",
+            (form_id, lexeme_id),
+        ).fetchone()
     return conn.execute(
         "SELECT id FROM readings WHERE form_id = ? ORDER BY id LIMIT 1",
-        (form_id,)).fetchone()
+        (form_id,),
+    ).fetchone()
 
 
-def _audio_als_db_zeile(conn, form_id: int, voice: str, ls: float,
-                        default_voice: str):
+def _audio_als_db_zeile(conn, form_id: int, lexeme_id: int | None,
+                        voice: str, ls: float, default_voice: str):
     """Passende Audiodatei aus reading_audio (inkl. stimmenlosem
     Altbestand, voice='' = Default-Stimme)."""
-    row = conn.execute(
+    sql = (
         "SELECT a.filename FROM reading_audio a"
         " JOIN readings r ON r.id = a.reading_id"
-        " WHERE r.form_id = ? AND (a.voice = ? OR (a.voice = '' AND ?))"
+        " WHERE r.form_id = ?"
+    )
+    params: list = [form_id]
+    if lexeme_id is not None:
+        sql += " AND r.lexeme_id = ?"
+        params.append(lexeme_id)
+    sql += (
+        " AND (a.voice = ? OR (a.voice = '' AND ?))"
         " AND a.length_scale = ?"
-        " ORDER BY (a.voice = '') LIMIT 1",
-        (form_id, voice, 1 if voice == default_voice else 0, ls)).fetchone()
+        " ORDER BY (a.voice = '') LIMIT 1"
+    )
+    params.extend([voice, 1 if voice == default_voice else 0, ls])
+    row = conn.execute(sql, params).fetchone()
     return row["filename"] if row else None
 
 
 def _audio_dbschreiben(conn, form_id: int, lexeme_id: int | None,
                        voice: str, ls: float, filename: str) -> None:
     """Synthese-Ergebnis als reading_audio-Zeile festhalten."""
-    r = _lesart_fuer(conn, form_id)
+    r = _lesart_fuer(conn, form_id, lexeme_id)
     if not r:
         conn.execute(
             "INSERT OR IGNORE INTO readings (form_id, lexeme_id, source)"
             " VALUES (?, ?, 'synthesis')", (form_id, lexeme_id))
-        r = _lesart_fuer(conn, form_id)
+        r = _lesart_fuer(conn, form_id, lexeme_id)
     conn.execute(
         "INSERT OR IGNORE INTO reading_audio (reading_id, voice,"
         " length_scale, filename) VALUES (?, ?, ?, ?)",
@@ -3461,7 +3511,7 @@ def _audio_dbschreiben(conn, form_id: int, lexeme_id: int | None,
 
 @app.get("/anhoeren")
 def anhoeren(word: str, language: str = "de", voice: str | None = None,
-             length_scale: float | None = None):
+             length_scale: float | None = None, entry_id: int | None = None):
     """Wort aussprechen (Piper auf dem Pi). Gecacht pro Eintrag und
     Sprecher: audio/<lang>-<id>-<voice>.wav — Synthese nur beim ersten
     Aufruf. Unbekannte Wörter laufen als Test (eigener Cache-Namespace),
@@ -3492,10 +3542,25 @@ def anhoeren(word: str, language: str = "de", voice: str | None = None,
         ).fetchone()
         db_file = None
         if row:
+            if entry_id is not None:
+                linked = conn.execute(
+                    "SELECT 1 FROM readings r JOIN lexemes l ON l.id = r.lexeme_id"
+                    " WHERE r.form_id = ? AND r.lexeme_id = ?"
+                    " AND l.status <> 'candidate'",
+                    (row["id"], entry_id),
+                ).fetchone()
+                if not linked:
+                    raise HTTPException(
+                        404,
+                        f"Eintrag {entry_id} ist nicht mit '{wort}' ({lang}) verknüpft",
+                    )
+                row = dict(row)
+                row["lex_id"] = entry_id
             voice_cfg = PIPER_VOICES[lang][voice_key]
             ls = voice_cfg["length_scale"] if length_scale is None \
                 else length_scale
-            db_file = _audio_als_db_zeile(conn, row["id"], voice_key, ls,
+            db_file = _audio_als_db_zeile(conn, row["id"], row["lex_id"],
+                                          voice_key, ls,
                                           _default_voice(lang))
     finally:
         conn.close()
@@ -3508,7 +3573,8 @@ def anhoeren(word: str, language: str = "de", voice: str | None = None,
         if db_file and (AUDIO_DIR / db_file).is_file():
             return FileResponse(AUDIO_DIR / db_file, media_type="audio/wav",
                                 filename=f"{wort}.wav")
-        out = AUDIO_DIR / f"{lang}-{row['id']}-{voice_key}{ls_tag}.wav"
+        lex_tag = f"-l{row['lex_id']}" if row["lex_id"] is not None else ""
+        out = AUDIO_DIR / f"{lang}-{row['id']}{lex_tag}-{voice_key}{ls_tag}.wav"
         text = row["word"]
         lex_id = row["lex_id"]
         form_id = row["id"]
@@ -3735,9 +3801,7 @@ def set_image(entry_id: int, body: ImageIn, _=Depends(require_api_key)):
         _set_main_image(conn, entry_id, body.filename)
         conn.commit()
         (IMAGES_DIR / body.filename).write_bytes(data)
-        row = conn.execute(
-            f"{_ENTRY_SELECT} WHERE w.id = ?", (entry_id,)
-        ).fetchone()
+        row = _entry_row_for_lexeme(conn, entry_id)
         return _entry_from_row(conn, row)
     finally:
         conn.close()
@@ -3765,9 +3829,7 @@ def set_image_ref(entry_id: int, body: ImageIn, _=Depends(require_api_key)):
                 " VALUES (?,?)", (entry_id, body.filename))
             _set_main_image(conn, entry_id, body.filename)
             conn.commit()
-        row = conn.execute(
-            f"{_ENTRY_SELECT} WHERE w.id = ?", (entry_id,)
-        ).fetchone()
+        row = _entry_row_for_lexeme(conn, entry_id)
         return _entry_from_row(conn, row)
     finally:
         conn.close()
