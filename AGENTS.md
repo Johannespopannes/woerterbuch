@@ -53,6 +53,25 @@ Checkout auf dem Pi: `/home/johannes/prozess`, HTTP **`127.0.0.1:8811`**).
 
 Wörter und Bilder sind **unabhängige** Instances. Hängt Flux/gpuq, laufen Wörter weiter.
 
+### Asynchrone Produktion (`async_production.py`)
+
+Dauerbetrieb ohne blockierende Skript-Jobs:
+
+| Befehl | Wirkung |
+|---|---|
+| `dispatch-recheck` | Recheck-Queue → `modelhub_infer`-Jobs (prozess), ohne Warten |
+| `collect` | fertige Jobs abholen, `formen/batch` + `/recheck` anwenden |
+| `tick` / `loop` | collect → modellfreies `example_reuse` → erneut dispatch |
+| `pi/wb_autonomy.sh` | systemd-fähiger Dauerloop (`pi/wb-autonomy.service`) |
+
+Inferenz-Ledger: Tabelle `infer_tasks`. Parallelität: mehrere Infer-Jobs
+in flight + lokale Passes dazwischen.
+
+**Anforderung Prozess-Verantwortlicher (optional, nicht blockierend):**
+HTTP-Callback-URL nach Job-Ende an Wörterbuch (`POST /internal/…`) würde
+Polling verkürzen; Client pollt heute `GET /v1/jobs/{id}`. Adapter
+`modelhub_infer` reicht für den aktuellen Pfad.
+
 ### Client-Anbindung (Wörterbuch → prozess)
 
 Einstieg: Root-CLI `prozess_client.py` bzw. Bibliothek `app.prozess_client`

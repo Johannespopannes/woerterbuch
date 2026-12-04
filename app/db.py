@@ -350,6 +350,26 @@ CREATE INDEX IF NOT EXISTS idx_reading_audio ON reading_audio (reading_id);
 CREATE INDEX IF NOT EXISTS idx_reading_audio_pron
 ON reading_audio (pronunciation_id);
 """),
+    # Asynchrone Inferenz-Aufträge (Wörterbuch-seitig): einzelne Modellanfragen
+    # über prozess modelhub_infer, Ergebnisse später abholen und anwenden.
+    ("v2_infer_tasks", """
+CREATE TABLE IF NOT EXISTS infer_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind VARCHAR(64) NOT NULL,
+    language VARCHAR(10) NOT NULL DEFAULT '',
+    status VARCHAR(32) NOT NULL DEFAULT 'pending',
+    prozess_job_id VARCHAR(64) NOT NULL DEFAULT '',
+    payload TEXT NOT NULL,
+    result TEXT,
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_infer_tasks_status
+ON infer_tasks (status, kind);
+CREATE INDEX IF NOT EXISTS idx_infer_tasks_job
+ON infer_tasks (prozess_job_id);
+"""),
 ]
 
 

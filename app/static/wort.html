@@ -340,64 +340,18 @@ function ladeTlhGrammatik() {
 
 // ---------- Eine Lesart (Lexem) komplett generisch aus dem Bundle rendern
 function spielAudio(url, btn, idleLabel) {
-  if (btn) {
-    btn.disabled = true;
-    const prev = btn.textContent;
-    btn.textContent = '…';
-    const fertig = () => {
-      btn.disabled = false;
-      btn.textContent = idleLabel || prev;
-    };
-    const a = new Audio(url);
-    a.addEventListener('ended', fertig);
-    a.addEventListener('error', fertig);
-    a.play().catch(fertig);
-    return;
-  }
-  new Audio(url).play().catch(() => {});
+  return WB.spielAudio(url, btn, idleLabel);
 }
 
 function renderLexAussprache(lex, anzahl) {
-  const rd = (lex.readings || []).find(x => (x.pronunciations || []).length)
-    || (lex.readings || [])[0];
-  if (!rd) return null;
-  const prons = rd.pronunciations || [];
-  const box = document.createElement('div');
-  box.className = 'lex-aussprache';
-  if (!prons.length) {
-    if (anzahl <= 1) return null;
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'ton-klein';
-    btn.textContent = '🔊 Lesart';
-    btn.title = 'Diese Lesart anhören';
-    btn.addEventListener('click', () => {
-      aktiveLesartId = lex.id;
-      aktivePronId = null;
-      spielAudio(anhoerenUrl(lex.id, null), btn, '🔊 Lesart');
-    });
-    box.appendChild(btn);
-    return box;
-  }
-  for (const pr of prons) {
-    const s = document.createElement('span');
-    s.className = 'transkript';
-    s.appendChild(document.createTextNode(
-      (pr.transcription || '') + (pr.note ? ' (' + pr.note + ')' : '')));
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'ton-klein';
-    btn.textContent = '🔊';
-    btn.title = 'Diese Aussprache anhören';
-    btn.addEventListener('click', () => {
-      aktiveLesartId = lex.id;
-      aktivePronId = pr.id || null;
-      spielAudio(anhoerenUrl(lex.id, pr.id || null), btn, '🔊');
-    });
-    s.appendChild(btn);
-    box.appendChild(s);
-  }
-  return box;
+  return WB.renderLexAussprache(lex, {
+    anzahlLesarten: anzahl,
+    onPlay: (entryId, pronunciationId, btn, idle) => {
+      aktiveLesartId = entryId;
+      aktivePronId = pronunciationId;
+      WB.spielAudio(anhoerenUrl(entryId, pronunciationId), btn, idle);
+    },
+  });
 }
 
 function renderLexem(lex, index, anzahl) {

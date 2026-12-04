@@ -1,0 +1,16 @@
+[Unit]
+Description=Woerterbuch async autonomy (infer dispatch/collect + local passes)
+After=network-online.target woerterbuch.service prozess.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=johannes
+WorkingDirectory=/home/johannes/woerterbuch
+ExecStart=/bin/bash /home/johannes/woerterbuch/pi/wb_autonomy.sh
+Restart=always
+RestartSec=30
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

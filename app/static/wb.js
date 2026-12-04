@@ -157,4 +157,76 @@
     ja: 'Ja',
     nein: 'Nein',
   };
+
+  // ---------- Audio ----------
+  WB.spielAudio = function (url, btn, idleLabel) {
+    if (btn) {
+      btn.disabled = true;
+      const prev = btn.textContent;
+      btn.textContent = '…';
+      const fertig = () => {
+        btn.disabled = false;
+        btn.textContent = idleLabel || prev;
+      };
+      const a = new Audio(url);
+      a.addEventListener('ended', fertig);
+      a.addEventListener('error', fertig);
+      a.play().catch(fertig);
+      return;
+    }
+    new Audio(url).play().catch(() => {});
+  };
+
+  // Aussprache einer Lesart inkl. Anhören-Buttons.
+  // opts: { anzahlLesarten, onPlay(entryId, pronunciationId, btn, idleLabel) }
+  WB.renderLexAussprache = function (lex, opts) {
+    opts = opts || {};
+    const anzahl = opts.anzahlLesarten || 1;
+    const onPlay = opts.onPlay;
+    const rd = (lex.readings || []).find(x => (x.pronunciations || []).length)
+      || (lex.readings || [])[0];
+    if (!rd) return null;
+    const prons = rd.pronunciations || [];
+    const box = document.createElement('div');
+    box.className = 'lex-aussprache';
+    if (!prons.length) {
+      if (anzahl <= 1) return null;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ton-klein';
+      btn.textContent = '🔊 Lesart';
+      btn.title = 'Diese Lesart anhören';
+      btn.addEventListener('click', () => {
+        if (onPlay) onPlay(lex.id, null, btn, '🔊 Lesart');
+      });
+      box.appendChild(btn);
+      return box;
+    }
+    for (const pr of prons) {
+      const s = document.createElement('span');
+      s.className = 'transkript';
+      s.appendChild(document.createTextNode(
+        (pr.transcription || '') + (pr.note ? ' (' + pr.note + ')' : '')));
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ton-klein';
+      btn.textContent = '🔊';
+      btn.title = 'Diese Aussprache anhören';
+      btn.addEventListener('click', () => {
+        if (onPlay) onPlay(lex.id, pr.id || null, btn, '🔊');
+      });
+      s.appendChild(btn);
+      box.appendChild(s);
+    }
+    return box;
+  };
+
+  // Wortdaten-Bundle laden (gemeinsamer Einstieg für Wortseiten).
+  WB.fetchWortdaten = async function (wort, language) {
+    const r = await fetch('/wortdaten?' + new URLSearchParams({
+      word: wort, language: language,
+    }));
+    if (!r.ok) return null;
+    return r.json();
+  };
 })();
