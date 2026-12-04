@@ -427,7 +427,7 @@ def dispatch_sense_review(
                 "model": INFER_MODEL,
                 "source_prefix": "async-sense-review",
             },
-            body=build_chat_body(prompt, temperature=0, max_tokens=1200),
+            body=build_chat_body(prompt, temperature=0, max_tokens=2500),
             job_type="woerterbuch.infer.sense_review",
         )
         if meta:
@@ -537,7 +537,7 @@ def dispatch_translate(
                 "prompt": prompt,
                 "model": INFER_MODEL,
             },
-            body=build_chat_body(prompt, temperature=0, max_tokens=800),
+            body=build_chat_body(prompt, temperature=0, max_tokens=2000),
             job_type="woerterbuch.infer.translate",
         )
         if meta:
@@ -788,7 +788,11 @@ def _content_from_infer_result(finished: dict) -> str:
         choices = response.get("choices") or []
         if choices:
             msg = choices[0].get("message") or {}
-            return str(msg.get("content") or "")
+            # Manche Cloud-Modelle liefern JSON nur in reasoning und leerem content.
+            text = str(msg.get("content") or "").strip()
+            if not text:
+                text = str(msg.get("reasoning") or msg.get("reasoning_content") or "").strip()
+            return text
         if "raw" in response:
             return str(response["raw"])
     return str(payload.get("stdout_tail") or "")

@@ -178,6 +178,24 @@ def test_apply_translate_queues_sense_map_on_409():
     assert maps
 
 
+def test_content_from_infer_falls_back_to_reasoning():
+    finished = {
+        "result": {
+            "result_payload": {
+                "response": {
+                    "choices": [{
+                        "message": {
+                            "content": "",
+                            "reasoning": '{"1":{"valid":false}}',
+                        },
+                    }],
+                },
+            },
+        },
+    }
+    assert ap._content_from_infer_result(finished) == '{"1":{"valid":false}}'
+
+
 def test_autonomy_tick_reihenfolge_collect_local_dispatch():
     order = []
 
