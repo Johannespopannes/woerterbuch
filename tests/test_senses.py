@@ -347,9 +347,17 @@ def test_sense_link_nur_https():
 def test_etym_queue_nur_unbelegte():
     eid = _eintrag("etymq", "de", "mehrdeutig")
     sid = _sinn(eid, "Sinn ohne Beleg")
+    client.post(
+        f"/entries/{eid}/source-links",
+        json={"kind": "wiktionary",
+              "url": "https://de.wiktionary.org/wiki/etymq"},
+        headers=KEY,
+    )
     rows = client.get("/senses/etym-queue?language=de&limit=200"
                       ).json()["rows"]
-    assert any(r["sense_id"] == sid for r in rows)
+    row = next(r for r in rows if r["sense_id"] == sid)
+    assert {"kind": "wiktionary",
+            "url": "https://de.wiktionary.org/wiki/etymq"} in row["entry_source_links"]
     client.post(f"/senses/{sid}/links",
                 json={"kind": "etymologie",
                       "url": "https://de.wiktionary.org/wiki/etymq",
@@ -471,6 +479,49 @@ def test_bildqueue_arbeitet_auf_geprueften_bedeutungen():
     row = next(x for x in rows if x["sense_id"] == sid)
     assert row["entry_id"] == eid
     assert row["label"] == "Gegenstand"
+
+
+def test_example_queue_zeigt_wiederverwendbare_lexembeispiele():
+    eid = _eintrag("BeispielWort", "de", "x")
+    sid = _sinn(eid, "konkreter Sinn")
+    client.put(
+        f"/senses/{sid}/definitions",
+        json={"lang": "de", "text": "etwas Konkretes"},
+        headers=KEY)
+    client.patch(
+        f"/senses/{sid}/review",
+        json={"valid": True, "label": "konkreter Sinn",
+              "word_class": "Substantiv",
+              "description": "etwas Konkretes"},
+        headers=KEY)
+    r = client.post(
+        f"/entries/{eid}/examples",
+        json={"text": "Das ist ein Beispiel.", "source": "test"},
+        headers=KEY,
+    )
+    assert r.status_code == 201, r.text
+    rows = client.get(
+        "/senses/example-queue", params={"language": "de", "limit": 200}
+    ).json()["rows"]
+    row = next(x for x in rows if x["sense_id"] == sid)
+    assert row["reusable_entry_example_count"] == 1
+    assert row["reusable_entry_examples"][0]["text"] == "Das ist ein Beispiel."
+
+
+def test_sinn_kann_lexembeispiele_wiederverwenden():
+    eid = _eintrag("ReuseBeispiel", "de", "x")
+    sid = _sinn(eid, "Sinn")
+    r = client.post(
+        f"/entries/{eid}/examples",
+        json={"text": "Wiederverwendbares Beispiel.", "source": "test"},
+        headers=KEY,
+    )
+    assert r.status_code == 201, r.text
+    r = client.post(f"/senses/{sid}/examples/reuse-entry", headers=KEY)
+    assert r.status_code == 202, r.text
+    senses = client.get(f"/entries/{eid}/senses").json()["senses"]
+    examples = next(x for x in senses if x["id"] == sid)["examples"]
+    assert examples[0]["text"] == "Wiederverwendbares Beispiel."
 
 
 def test_synonyme_erscheinen_an_bedeutung():

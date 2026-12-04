@@ -353,6 +353,12 @@ class SourceLinkIn(BaseModel):
     url: str = Field(min_length=8, max_length=300)
 
 
+class ExampleIn(BaseModel):
+    text: str = Field(min_length=1, max_length=1000)
+    form_id: int | None = None
+    source: str = Field(default="model", max_length=40)
+
+
 class WordIn(BaseModel):
     """Wort eines Eintrags korrigieren (Tippfehler, Kodier-Müll)."""
     word: str = Field(min_length=1, max_length=100)
@@ -2025,6 +2031,20 @@ def _senses_fuer_eintrag(conn, entry_id: int) -> list[dict]:
         imgs = conn.execute(
             "SELECT filename FROM meaning_images WHERE meaning_id = ?"
             " ORDER BY id", (sid,)).fetchall()
+        examples = [
+            {
+                "text": r["text"],
+                "form_id": r["form_id"],
+                "word": r["word"],
+            }
+            for r in conn.execute(
+                "SELECT me.text, me.form_id, w.word"
+                " FROM meaning_examples me"
+                " LEFT JOIN word_forms w ON w.id = me.form_id"
+                " WHERE me.meaning_id = ? ORDER BY me.id",
+                (sid,),
+            ).fetchall()
+        ]
         syns = conn.execute(
             "SELECT sm.id AS sense_id, sm.lexeme_id AS entry_id,"
             " COALESCE((SELECT w.word FROM readings r"
@@ -2054,6 +2074,7 @@ def _senses_fuer_eintrag(conn, entry_id: int) -> list[dict]:
             "def_sources": {d["lang"]: d["source"] for d in defs},
             "translations": [dict(t) for t in trans],
             "synonyms": [dict(x) for x in syns],
+            "examples": examples,
             "links": [dict(l) for l in links],
             "images": [i["filename"] for i in imgs],
         })
@@ -2198,6 +2219,165 @@ def review_sense(sense_id: int, body: SenseReviewIn,
         conn.commit()
         return {"ok": True, "sense_id": sense_id,
                 "status": "reviewed" if body.valid else "rejected"}
+    finally:
+        conn.close()
+
+
+@app.get("/senses/example-queue")
+def senses_example_queue(
+    language: str = Query(min_length=2, max_length=8),
+    limit: int = Query(default=100, le=500),
+    offset: int = 0,
+):
+    """Geprüfte Bedeutungen ohne eigene Beispiele, inkl. Wiederverwendungshinweisen."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT m.id AS sense_id, m.lexeme_id AS entry_id, m.label,"
+            " d.text, w.word, w.language"
+            " FROM meanings m"
+            " JOIN lexemes l ON l.id = m.lexeme_id"
+            " JOIN readings rw ON rw.id = (SELECT r0.id FROM readings r0"
+            "   WHERE r0.lexeme_id = l.id ORDER BY r0.id LIMIT 1)"
+            " JOIN word_forms w ON w.id = rw.form_id"
+            " JOIN meaning_definitions d ON d.meaning_id = m.id"
+            "  AND d.lang = w.language"
+            " WHERE w.language = ? AND m.status = 'reviewed'"
+            " AND NOT EXISTS (SELECT 1 FROM meaning_examples me"
+            "  WHERE me.meaning_id = m.id)"
+            " ORDER BY m.id LIMIT ? OFFSET ?",
+            (language.lower(), limit, offset),
+        ).fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            reuse_rows = conn.execute(
+                "SELECT DISTINCT le.text, le.form_id, w.word"
+                " FROM lexeme_examples le"
+                " LEFT JOIN word_forms w ON w.id = le.form_id"
+                " WHERE le.lexeme_id = ? ORDER BY le.id",
+                (row["entry_id"],),
+            ).fetchall()
+            item["reusable_entry_examples"] = [dict(r) for r in reuse_rows]
+            item["reusable_entry_example_count"] = len(item["reusable_entry_examples"])
+            item["meaning_link_count"] = conn.execute(
+                "SELECT COUNT(*) AS n FROM meaning_links WHERE meaning_id = ?",
+                (row["sense_id"],),
+            ).fetchone()["n"]
+            item["entry_source_link_count"] = conn.execute(
+                "SELECT COUNT(*) AS n FROM source_links WHERE lexeme_id = ?",
+                (row["entry_id"],),
+            ).fetchone()["n"]
+            out.append(item)
+        return {"rows": out}
+    finally:
+        conn.close()
+
+
+@app.post("/entries/{entry_id}/examples", status_code=201)
+def add_entry_example(entry_id: int, body: ExampleIn,
+                      _=Depends(require_api_key)):
+    """Lexemnahes Beispiel als wiederverwendbarer Bestand."""
+    conn = get_conn()
+    try:
+        lex = conn.execute(
+            "SELECT id FROM lexemes WHERE id = ?",
+            (entry_id,),
+        ).fetchone()
+        if not lex:
+            raise HTTPException(404, f"Eintrag {entry_id} nicht gefunden")
+        if body.form_id is not None:
+            linked = conn.execute(
+                "SELECT 1 FROM readings WHERE form_id = ? AND lexeme_id = ?",
+                (body.form_id, entry_id),
+            ).fetchone()
+            if not linked:
+                raise HTTPException(
+                    404,
+                    f"Wortform {body.form_id} ist nicht mit Eintrag {entry_id} verknüpft",
+                )
+        conn.execute(
+            "INSERT INTO lexeme_examples (lexeme_id, form_id, text, source)"
+            " VALUES (?, ?, ?, ?)",
+            (entry_id, body.form_id, body.text.strip(), body.source),
+        )
+        conn.commit()
+        return {"ok": True, "entry_id": entry_id, "form_id": body.form_id}
+    finally:
+        conn.close()
+
+
+@app.post("/senses/{sense_id}/examples", status_code=201)
+def add_sense_example(sense_id: int, body: ExampleIn,
+                      _=Depends(require_api_key)):
+    """Bedeutungsbezogenes Beispiel anlegen."""
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT id, lexeme_id FROM meanings WHERE id = ?",
+            (sense_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, f"Sinn {sense_id} nicht gefunden")
+        if body.form_id is not None:
+            linked = conn.execute(
+                "SELECT 1 FROM readings WHERE form_id = ? AND lexeme_id = ?",
+                (body.form_id, row["lexeme_id"]),
+            ).fetchone()
+            if not linked:
+                raise HTTPException(
+                    404,
+                    f"Wortform {body.form_id} ist nicht mit Sinn {sense_id} verknüpft",
+                )
+        conn.execute(
+            "INSERT INTO meaning_examples (meaning_id, form_id, text, source)"
+            " VALUES (?, ?, ?, ?)",
+            (sense_id, body.form_id, body.text.strip(), body.source),
+        )
+        conn.commit()
+        return {"ok": True, "sense_id": sense_id, "form_id": body.form_id}
+    finally:
+        conn.close()
+
+
+@app.post("/senses/{sense_id}/examples/reuse-entry", status_code=202)
+def reuse_entry_examples_for_sense(sense_id: int, _=Depends(require_api_key)):
+    """Vorhandene Lexem-Beispiele verlustfrei als Sinn-Beispiele übernehmen."""
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT id, lexeme_id FROM meanings WHERE id = ?",
+            (sense_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, f"Sinn {sense_id} nicht gefunden")
+        examples = conn.execute(
+            "SELECT text, form_id FROM lexeme_examples"
+            " WHERE lexeme_id = ? ORDER BY id",
+            (row["lexeme_id"],),
+        ).fetchall()
+        if not examples:
+            raise HTTPException(404, "Keine wiederverwendbaren Lexem-Beispiele gefunden")
+        copied = 0
+        texts: list[str] = []
+        for ex in examples:
+            before = conn.execute(
+                "SELECT 1 FROM meaning_examples"
+                " WHERE meaning_id = ? AND text = ?"
+                " AND COALESCE(form_id, 0) = COALESCE(?, 0)",
+                (sense_id, ex["text"], ex["form_id"]),
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO meaning_examples (meaning_id, form_id, text, source)"
+                " VALUES (?, ?, ?, 'lexeme-example-reuse')",
+                (sense_id, ex["form_id"], ex["text"]),
+            )
+            if not before:
+                copied += 1
+                texts.append(ex["text"])
+        conn.commit()
+        return {"ok": True, "sense_id": sense_id, "copied": copied,
+                "examples": texts}
     finally:
         conn.close()
 
@@ -2552,7 +2732,22 @@ def senses_etym_queue(language: str = Query(min_length=2, max_length=8),
             "  SELECT 1 FROM meaning_links sl"
             "  WHERE sl.meaning_id = m.id AND sl.kind = 'etymologie')"
             " ORDER BY m.id LIMIT ?", (language.lower(), limit)).fetchall()
-        return {"rows": [dict(r) for r in rows]}
+        out = []
+        for row in rows:
+            item = dict(row)
+            item["entry_source_links"] = [
+                {"kind": r["kind"], "url": r["url"]}
+                for r in conn.execute(
+                    "SELECT kind, url FROM source_links"
+                    " WHERE lexeme_id = ? ORDER BY kind",
+                    (conn.execute(
+                        "SELECT lexeme_id FROM meanings WHERE id = ?",
+                        (row["sense_id"],),
+                    ).fetchone()["lexeme_id"],),
+                ).fetchall()
+            ]
+            out.append(item)
+        return {"rows": out}
     finally:
         conn.close()
 
