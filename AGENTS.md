@@ -23,6 +23,40 @@ Fehlt eine Bedeutung, ist eine Übersetzung falsch oder passt ein Bild nicht, wi
 
 Ein vom Assistenten korrigierter Wörterbucheintrag ist kein Entwicklungsfortschritt. Ein Produktionsverfahren, das eigenständig Tausende vergleichbare Einträge korrigieren kann, ist Entwicklungsfortschritt.
 
+## Orchestrierung (prozess.tassekaffee.com)
+
+Seit Cutover **orchestriert nicht mehr** `woerterbuch-pipeline.service` / `pi/pipeline.sh`.
+Steuerung liegt im separaten Repo/Dienst **`prozess`** (Forgejo `johannes/prozess`,
+Checkout auf dem Pi: `/home/johannes/prozess`, HTTP **`127.0.0.1:8811`**).
+
+### Was das bedeutet für dieses Repo
+
+- **Hier bleiben:** Skripte und API (`harvester.py`, `image_harvester.py`, FastAPI `:8805`, DB, Frontend).
+- **Nicht hier:** Scheduler, „Wörter und Bilder hintereinander“, systemd-Monolith wieder einschalten.
+- `pi/pipeline.sh` ist **Notfall-only** (`woerterbuch-pipeline.service` ist disabled).
+
+### Prozesse
+
+| ProcessDef | Action (prozess) | Ruft auf |
+|---|---|---|
+| `woerterbuch.words` | `woerterbuch.words_cycle` | `harvester.py` seed/define/suggest/gap — **ohne** Bilder |
+| `woerterbuch.images` | `woerterbuch.images_cycle` | `image_harvester.py` (Render weiter über icons-`gpuq`, `WB_RENDER_QUEUE=1`) |
+
+Wörter und Bilder sind **unabhängige** Instances. Hängt Flux/gpuq, laufen Wörter weiter.
+
+### Gates / Timeouts
+
+- Words: Gate `model:mistral-large-4:cloud` (Cloud = immer grün).
+- Images: Gate `queue:icons-gpu` — blockiert, wenn Pending+Claimed ≥ Limit (Default 8).
+- Bild-Queue-Wait: Env `WB_GPUQ_WAIT_S` (Default 1800 s), plus Action-Timeout ~30 min.
+
+### Bedienung (Pi)
+
+- Status-UI: `http://127.0.0.1:8811/v1/ui`
+- Manuell: `POST /v1/processes/woerterbuch.words/start` bzw. `…/woerterbuch.images/start`
+- Scheduler: alle ~5 min Event `schedule.tick`
+- Wahrheit Orchestrierung: Repo `C:\Repos\prozess.tassekaffee.com` / `AGENTS.md` dort
+
 ### Nicht tun
 
 - Keine Wörterbucheinträge anlegen oder korrigieren.
