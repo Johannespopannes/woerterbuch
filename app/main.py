@@ -336,6 +336,23 @@ class MeaningTransferIn(BaseModel):
     source: str = Field(default="meaning-transfer", max_length=50)
 
 
+class LexemeMergeIn(BaseModel):
+    """Quell-Lexem verlustfrei in ein Ziel-Lexem überführen."""
+    target_entry_id: int
+    reason: str = Field(default="", max_length=300)
+    source: str = Field(default="lexeme-merge", max_length=50)
+
+
+class LexemeSplitIn(BaseModel):
+    """Teile eines Lexems in ein neues Lexem auslagern (nicht-destruktiv)."""
+    form_ids: list[int] = Field(default_factory=list)
+    sense_ids: list[int] = Field(default_factory=list)
+    lemma: str | None = Field(default=None, max_length=100)
+    word_class: str = Field(default="", max_length=50)
+    reason: str = Field(default="", max_length=300)
+    source: str = Field(default="lexeme-split", max_length=50)
+
+
 class DefinitionIn(BaseModel):
     definition: str = Field(min_length=1, max_length=1000)
 
@@ -445,7 +462,9 @@ def _form_row(conn, word: str, language: str):
 def _linked_lexeme_rows(conn, form_id: int, include_candidates: bool = False):
     sql = f"{_ENTRY_SELECT} WHERE w.id = ?"
     if not include_candidates:
-        sql += " AND l.status <> 'candidate'"
+        sql += " AND l.status NOT IN ('candidate', 'merged')"
+    else:
+        sql += " AND l.status <> 'merged'"
     sql += " ORDER BY l.id"
     return conn.execute(sql, (form_id,)).fetchall()
 
@@ -469,7 +488,8 @@ def _entry_row_for_lexeme(conn, lexeme_id: int):
 
 
 def _mark_lexemes_for_review(conn, lexeme_ids: list[int], reason: str,
-                             source: str, form_ids: list[int] | None = None):
+                             source: str, form_ids: list[int] | None = None,
+                             *, force_status: str | None = "provisional"):
     """Bestehende Lexeme verlustfrei für erneute fachliche Prüfung markieren."""
     clean_reason = reason.strip()
     form_ids = [int(fid) for fid in (form_ids or []) if fid is not None]
@@ -479,7 +499,7 @@ def _mark_lexemes_for_review(conn, lexeme_ids: list[int], reason: str,
             continue
         seen.add(lexeme_id)
         row = conn.execute(
-            "SELECT attrs FROM lexemes WHERE id = ?",
+            "SELECT attrs, status FROM lexemes WHERE id = ?",
             (lexeme_id,),
         ).fetchone()
         if not row:
@@ -498,15 +518,253 @@ def _mark_lexemes_for_review(conn, lexeme_ids: list[int], reason: str,
             attrs.get("review_requested_count") or 0
         ) + 1
         attrs["review_form_ids"] = review_forms
-        conn.execute(
-            "UPDATE lexemes SET status = 'provisional', attrs = ? WHERE id = ?",
-            (json.dumps(attrs, ensure_ascii=False), lexeme_id),
-        )
+        if force_status is None:
+            conn.execute(
+                "UPDATE lexemes SET attrs = ? WHERE id = ?",
+                (json.dumps(attrs, ensure_ascii=False), lexeme_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE lexemes SET status = ?, attrs = ? WHERE id = ?",
+                (force_status, json.dumps(attrs, ensure_ascii=False), lexeme_id),
+            )
         conn.execute(
             "UPDATE meanings SET status = 'provisional', source = ?"
             " WHERE lexeme_id = ? AND status <> 'rejected'",
             (source, lexeme_id),
         )
+
+
+def _patch_lexeme_attrs(conn, lexeme_id: int, updates: dict,
+                        *, status: str | None = None) -> dict:
+    row = conn.execute(
+        "SELECT attrs FROM lexemes WHERE id = ?",
+        (lexeme_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, f"Eintrag {lexeme_id} nicht gefunden")
+    attrs = _attrs(row)
+    attrs.update(updates)
+    if status is None:
+        conn.execute(
+            "UPDATE lexemes SET attrs = ? WHERE id = ?",
+            (json.dumps(attrs, ensure_ascii=False), lexeme_id),
+        )
+    else:
+        conn.execute(
+            "UPDATE lexemes SET status = ?, attrs = ? WHERE id = ?",
+            (status, json.dumps(attrs, ensure_ascii=False), lexeme_id),
+        )
+    return attrs
+
+
+def _reassign_form(conn, source_entry_id: int, form_id: int,
+                   target_entry_id: int, transfer_source: str) -> int:
+    """Wortform/Lesart verlustfrei umhängen; gibt target_reading_id zurück."""
+    source_reading = conn.execute(
+        "SELECT id FROM readings WHERE form_id = ? AND lexeme_id = ?",
+        (form_id, source_entry_id),
+    ).fetchone()
+    if not source_reading:
+        raise HTTPException(
+            404,
+            f"Wortform {form_id} ist nicht mit Lexem {source_entry_id} verknüpft",
+        )
+    target_reading = conn.execute(
+        "SELECT id FROM readings WHERE form_id = ? AND lexeme_id = ?",
+        (form_id, target_entry_id),
+    ).fetchone()
+    source_reading_id = source_reading["id"]
+    if target_reading:
+        target_reading_id = target_reading["id"]
+        for row in conn.execute(
+            "SELECT transcription, note, source FROM pronunciations"
+            " WHERE reading_id = ? ORDER BY id",
+            (source_reading_id,),
+        ).fetchall():
+            conn.execute(
+                "INSERT OR IGNORE INTO pronunciations"
+                " (reading_id, transcription, note, source)"
+                " VALUES (?, ?, ?, ?)",
+                (
+                    target_reading_id,
+                    row["transcription"],
+                    row["note"],
+                    row["source"],
+                ),
+            )
+        for row in conn.execute(
+            "SELECT voice, length_scale, filename FROM reading_audio"
+            " WHERE reading_id = ? ORDER BY id",
+            (source_reading_id,),
+        ).fetchall():
+            conn.execute(
+                "INSERT OR IGNORE INTO reading_audio"
+                " (reading_id, voice, length_scale, filename)"
+                " VALUES (?, ?, ?, ?)",
+                (
+                    target_reading_id,
+                    row["voice"],
+                    row["length_scale"],
+                    row["filename"],
+                ),
+            )
+        conn.execute(
+            "DELETE FROM reading_audio WHERE reading_id = ?",
+            (source_reading_id,),
+        )
+        conn.execute(
+            "DELETE FROM pronunciations WHERE reading_id = ?",
+            (source_reading_id,),
+        )
+        conn.execute(
+            "DELETE FROM readings WHERE id = ?",
+            (source_reading_id,),
+        )
+    else:
+        conn.execute(
+            "UPDATE readings SET lexeme_id = ?, source = ? WHERE id = ?",
+            (target_entry_id, transfer_source, source_reading_id),
+        )
+        target_reading_id = source_reading_id
+    cells = conn.execute(
+        "SELECT cell FROM lexeme_forms WHERE lexeme_id = ? AND form_id = ?",
+        (source_entry_id, form_id),
+    ).fetchall()
+    for row in cells:
+        conn.execute(
+            "INSERT OR IGNORE INTO lexeme_forms (lexeme_id, form_id, cell)"
+            " VALUES (?, ?, ?)",
+            (target_entry_id, form_id, row["cell"]),
+        )
+    conn.execute(
+        "DELETE FROM lexeme_forms WHERE lexeme_id = ? AND form_id = ?",
+        (source_entry_id, form_id),
+    )
+    return target_reading_id
+
+
+def _reassign_meaning(conn, sense_id: int, target_entry_id: int,
+                      transfer_source: str) -> int:
+    row = conn.execute(
+        "SELECT id, lexeme_id FROM meanings WHERE id = ?",
+        (sense_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, f"Sinn {sense_id} nicht gefunden")
+    if row["lexeme_id"] == target_entry_id:
+        return sense_id
+    conn.execute(
+        "UPDATE meanings SET lexeme_id = ?, status = 'provisional',"
+        " source = ? WHERE id = ?",
+        (target_entry_id, transfer_source, sense_id),
+    )
+    return sense_id
+
+
+def _transfer_lexeme_assets(conn, source_id: int, target_id: int,
+                            transfer_source: str) -> dict:
+    """Eintragsweite Belege/Medien/Bewertungen zum Ziel übernehmen.
+
+    Quellzeilen bleiben als Spur erhalten, soweit UNIQUE das zulässt;
+    sonst werden sie umgehängt statt gelöscht.
+    """
+    moved = {
+        "defs_copied": 0,
+        "defs_kept_on_source": 0,
+        "images_copied": 0,
+        "examples_copied": 0,
+        "source_links_copied": 0,
+        "source_links_kept_on_source": 0,
+        "ratings_moved": 0,
+        "lexeme_ratings_copied": 0,
+    }
+    for row in conn.execute(
+        "SELECT lang, text, source FROM lexeme_defs WHERE lexeme_id = ?",
+        (source_id,),
+    ).fetchall():
+        existing = conn.execute(
+            "SELECT id FROM lexeme_defs WHERE lexeme_id = ? AND lang = ?",
+            (target_id, row["lang"]),
+        ).fetchone()
+        if existing:
+            moved["defs_kept_on_source"] += 1
+            continue
+        conn.execute(
+            "INSERT INTO lexeme_defs (lexeme_id, lang, text, source)"
+            " VALUES (?, ?, ?, ?)",
+            (target_id, row["lang"], row["text"], row["source"] or transfer_source),
+        )
+        moved["defs_copied"] += 1
+    for row in conn.execute(
+        "SELECT filename, is_main FROM lexeme_images WHERE lexeme_id = ?",
+        (source_id,),
+    ).fetchall():
+        before = conn.execute(
+            "SELECT id FROM lexeme_images WHERE lexeme_id = ? AND filename = ?",
+            (target_id, row["filename"]),
+        ).fetchone()
+        conn.execute(
+            "INSERT OR IGNORE INTO lexeme_images (lexeme_id, filename, is_main)"
+            " VALUES (?, ?, ?)",
+            (target_id, row["filename"], 0),
+        )
+        if not before:
+            moved["images_copied"] += 1
+        if row["is_main"] and not _main_image(conn, target_id):
+            _set_main_image(conn, target_id, row["filename"])
+    for row in conn.execute(
+        "SELECT form_id, text, source FROM lexeme_examples WHERE lexeme_id = ?",
+        (source_id,),
+    ).fetchall():
+        conn.execute(
+            "INSERT INTO lexeme_examples (lexeme_id, form_id, text, source)"
+            " VALUES (?, ?, ?, ?)",
+            (target_id, row["form_id"], row["text"], row["source"] or transfer_source),
+        )
+        moved["examples_copied"] += 1
+    for row in conn.execute(
+        "SELECT kind, url FROM source_links WHERE lexeme_id = ?",
+        (source_id,),
+    ).fetchall():
+        existing = conn.execute(
+            "SELECT id FROM source_links WHERE lexeme_id = ? AND kind = ?",
+            (target_id, row["kind"]),
+        ).fetchone()
+        if existing:
+            moved["source_links_kept_on_source"] += 1
+            continue
+        conn.execute(
+            "INSERT INTO source_links (lexeme_id, kind, url) VALUES (?, ?, ?)",
+            (target_id, row["kind"], row["url"]),
+        )
+        moved["source_links_copied"] += 1
+    cur = conn.execute(
+        "UPDATE ratings SET lexeme_id = ? WHERE lexeme_id = ?",
+        (target_id, source_id),
+    )
+    moved["ratings_moved"] = cur.rowcount or 0
+    for row in conn.execute(
+        "SELECT kind FROM lexeme_ratings WHERE lexeme_id = ?",
+        (source_id,),
+    ).fetchall():
+        exists = conn.execute(
+            "SELECT 1 FROM lexeme_ratings WHERE lexeme_id = ? AND kind = ?"
+            " LIMIT 1",
+            (target_id, row["kind"]),
+        ).fetchone()
+        if exists:
+            continue
+        conn.execute(
+            "INSERT INTO lexeme_ratings (lexeme_id, kind) VALUES (?, ?)",
+            (target_id, row["kind"]),
+        )
+        moved["lexeme_ratings_copied"] += 1
+    conn.execute(
+        "UPDATE rating_nonces SET lexeme_id = ? WHERE lexeme_id = ?",
+        (target_id, source_id),
+    )
+    return moved
 
 
 def _fetch_existing(language: str, words: list[str]) -> set[str]:
@@ -962,85 +1220,8 @@ def reassign_form_between_lexemes(entry_id: int, body: LexemeFormTransferIn,
                 "Wortformen dürfen nur zwischen Lexemen derselben Sprache"
                 " umgehängt werden",
             )
-        source_reading = conn.execute(
-            "SELECT id FROM readings WHERE form_id = ? AND lexeme_id = ?",
-            (body.form_id, entry_id),
-        ).fetchone()
-        if not source_reading:
-            raise HTTPException(
-                404,
-                f"Wortform {body.form_id} ist nicht mit Lexem {entry_id} verknüpft",
-            )
-        target_reading = conn.execute(
-            "SELECT id FROM readings WHERE form_id = ? AND lexeme_id = ?",
-            (body.form_id, body.target_entry_id),
-        ).fetchone()
-        source_reading_id = source_reading["id"]
-        if target_reading:
-            target_reading_id = target_reading["id"]
-            for row in conn.execute(
-                "SELECT transcription, note, source FROM pronunciations"
-                " WHERE reading_id = ? ORDER BY id",
-                (source_reading_id,),
-            ).fetchall():
-                conn.execute(
-                    "INSERT OR IGNORE INTO pronunciations"
-                    " (reading_id, transcription, note, source)"
-                    " VALUES (?, ?, ?, ?)",
-                    (
-                        target_reading_id,
-                        row["transcription"],
-                        row["note"],
-                        row["source"],
-                    ),
-                )
-            for row in conn.execute(
-                "SELECT voice, length_scale, filename FROM reading_audio"
-                " WHERE reading_id = ? ORDER BY id",
-                (source_reading_id,),
-            ).fetchall():
-                conn.execute(
-                    "INSERT OR IGNORE INTO reading_audio"
-                    " (reading_id, voice, length_scale, filename)"
-                    " VALUES (?, ?, ?, ?)",
-                    (
-                        target_reading_id,
-                        row["voice"],
-                        row["length_scale"],
-                        row["filename"],
-                    ),
-                )
-            conn.execute(
-                "DELETE FROM reading_audio WHERE reading_id = ?",
-                (source_reading_id,),
-            )
-            conn.execute(
-                "DELETE FROM pronunciations WHERE reading_id = ?",
-                (source_reading_id,),
-            )
-            conn.execute(
-                "DELETE FROM readings WHERE id = ?",
-                (source_reading_id,),
-            )
-        else:
-            conn.execute(
-                "UPDATE readings SET lexeme_id = ?, source = ? WHERE id = ?",
-                (body.target_entry_id, body.source, source_reading_id),
-            )
-            target_reading_id = source_reading_id
-        cells = conn.execute(
-            "SELECT cell FROM lexeme_forms WHERE lexeme_id = ? AND form_id = ?",
-            (entry_id, body.form_id),
-        ).fetchall()
-        for row in cells:
-            conn.execute(
-                "INSERT OR IGNORE INTO lexeme_forms (lexeme_id, form_id, cell)"
-                " VALUES (?, ?, ?)",
-                (body.target_entry_id, body.form_id, row["cell"]),
-            )
-        conn.execute(
-            "DELETE FROM lexeme_forms WHERE lexeme_id = ? AND form_id = ?",
-            (entry_id, body.form_id),
+        target_reading_id = _reassign_form(
+            conn, entry_id, body.form_id, body.target_entry_id, body.source
         )
         _mark_lexemes_for_review(
             conn,
@@ -1091,11 +1272,7 @@ def reassign_meaning_to_lexeme(sense_id: int, body: MeaningTransferIn,
                 "Bedeutungen dürfen nur zwischen Lexemen derselben Sprache"
                 " umgehängt werden",
             )
-        conn.execute(
-            "UPDATE meanings SET lexeme_id = ?, status = 'provisional',"
-            " source = ? WHERE id = ?",
-            (body.target_entry_id, body.source, sense_id),
-        )
+        _reassign_meaning(conn, sense_id, body.target_entry_id, body.source)
         _mark_lexemes_for_review(
             conn,
             [row["lexeme_id"], body.target_entry_id],
@@ -1110,6 +1287,315 @@ def reassign_meaning_to_lexeme(sense_id: int, body: MeaningTransferIn,
             "target_entry_id": body.target_entry_id,
             "status": "provisional",
         }
+    finally:
+        conn.close()
+
+
+@app.post("/entries/{entry_id}/merge", status_code=202)
+def merge_lexemes(entry_id: int, body: LexemeMergeIn,
+                  _=Depends(require_api_key)):
+    """Quell-Lexem verlustfrei in Ziel-Lexem überführen.
+
+    Formen, Bedeutungen, Medien, Quellen und Bewertungen wandern zum Ziel.
+    Das Quell-Lexem bleibt als nachvollziehbare Spur (status=merged) erhalten.
+    """
+    conn = get_conn()
+    try:
+        source_lex = conn.execute(
+            "SELECT id, language, lemma, word_class, status, attrs"
+            " FROM lexemes WHERE id = ?",
+            (entry_id,),
+        ).fetchone()
+        if not source_lex:
+            raise HTTPException(404, f"Eintrag {entry_id} nicht gefunden")
+        target_lex = conn.execute(
+            "SELECT id, language, lemma, word_class, status, attrs"
+            " FROM lexemes WHERE id = ?",
+            (body.target_entry_id,),
+        ).fetchone()
+        if not target_lex:
+            raise HTTPException(
+                404, f"Zieleintrag {body.target_entry_id} nicht gefunden"
+            )
+        if target_lex["id"] == entry_id:
+            raise HTTPException(409, "Quell- und Zieleintrag sind identisch")
+        if target_lex["language"] != source_lex["language"]:
+            raise HTTPException(
+                409,
+                "Lexeme dürfen nur innerhalb derselben Sprache zusammengeführt"
+                " werden",
+            )
+        if source_lex["status"] == "merged":
+            raise HTTPException(409, "Quell-Lexem ist bereits zusammengeführt")
+        form_ids = [
+            r["form_id"] for r in conn.execute(
+                "SELECT form_id FROM readings WHERE lexeme_id = ? ORDER BY id",
+                (entry_id,),
+            ).fetchall()
+        ]
+        sense_ids = [
+            r["id"] for r in conn.execute(
+                "SELECT id FROM meanings WHERE lexeme_id = ? ORDER BY id",
+                (entry_id,),
+            ).fetchall()
+        ]
+        moved_readings = []
+        for form_id in form_ids:
+            reading_id = _reassign_form(
+                conn, entry_id, form_id, body.target_entry_id, body.source
+            )
+            moved_readings.append(
+                {"form_id": form_id, "target_reading_id": reading_id}
+            )
+        for sense_id in sense_ids:
+            _reassign_meaning(conn, sense_id, body.target_entry_id, body.source)
+        assets = _transfer_lexeme_assets(
+            conn, entry_id, body.target_entry_id, body.source
+        )
+        stamp = now_str(0)
+        reason = body.reason or "Lexeme zusammengeführt"
+        source_history = _attrs(source_lex).get("merge_history") or []
+        if not isinstance(source_history, list):
+            source_history = []
+        source_history.append({
+            "at": stamp,
+            "into": body.target_entry_id,
+            "reason": reason,
+            "source": body.source,
+            "moved_form_ids": form_ids,
+            "moved_sense_ids": sense_ids,
+            "assets": assets,
+        })
+        _patch_lexeme_attrs(
+            conn,
+            entry_id,
+            {
+                "merged_into": body.target_entry_id,
+                "merged_at": stamp,
+                "merged_reason": reason,
+                "merged_source": body.source,
+                "merged_form_ids": form_ids,
+                "merged_sense_ids": sense_ids,
+                "merge_history": source_history,
+            },
+            status="merged",
+        )
+        target_history = _attrs(target_lex).get("merge_history") or []
+        if not isinstance(target_history, list):
+            target_history = []
+        target_history.append({
+            "at": stamp,
+            "from": entry_id,
+            "reason": reason,
+            "source": body.source,
+            "moved_form_ids": form_ids,
+            "moved_sense_ids": sense_ids,
+            "assets": assets,
+        })
+        merged_from = _attrs(target_lex).get("merged_from") or []
+        if not isinstance(merged_from, list):
+            merged_from = []
+        if entry_id not in merged_from:
+            merged_from.append(entry_id)
+        _patch_lexeme_attrs(
+            conn,
+            body.target_entry_id,
+            {
+                "merged_from": merged_from,
+                "merge_history": target_history,
+            },
+        )
+        _mark_lexemes_for_review(
+            conn,
+            [body.target_entry_id],
+            reason,
+            body.source,
+            form_ids,
+        )
+        # Quell-Spur behält status=merged, bekommt aber Review-Metadaten.
+        _mark_lexemes_for_review(
+            conn,
+            [entry_id],
+            reason,
+            body.source,
+            form_ids,
+            force_status=None,
+        )
+        conn.commit()
+        return {
+            "ok": True,
+            "entry_id": entry_id,
+            "target_entry_id": body.target_entry_id,
+            "moved_form_ids": form_ids,
+            "moved_sense_ids": sense_ids,
+            "moved_readings": moved_readings,
+            "assets": assets,
+            "source_status": "merged",
+            "target_status": "provisional",
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/entries/{entry_id}/split", status_code=201)
+def split_lexeme(entry_id: int, body: LexemeSplitIn,
+                 _=Depends(require_api_key)):
+    """Ausgewählte Formen/Bedeutungen in ein neues Lexem auslagern.
+
+    Das Ausgangs-Lexem bleibt erhalten; die neue Spur verweist aufeinander.
+    """
+    form_ids = sorted({int(x) for x in body.form_ids})
+    sense_ids = sorted({int(x) for x in body.sense_ids})
+    if not form_ids and not sense_ids:
+        raise HTTPException(
+            400, "Mindestens form_ids oder sense_ids sind erforderlich"
+        )
+    conn = get_conn()
+    try:
+        source_lex = conn.execute(
+            "SELECT id, language, lemma, word_class, status, attrs"
+            " FROM lexemes WHERE id = ?",
+            (entry_id,),
+        ).fetchone()
+        if not source_lex:
+            raise HTTPException(404, f"Eintrag {entry_id} nicht gefunden")
+        if source_lex["status"] == "merged":
+            raise HTTPException(
+                409, "Zusammengeführte Lexeme können nicht gesplittet werden"
+            )
+        for form_id in form_ids:
+            linked = conn.execute(
+                "SELECT 1 FROM readings WHERE form_id = ? AND lexeme_id = ?",
+                (form_id, entry_id),
+            ).fetchone()
+            if not linked:
+                raise HTTPException(
+                    404,
+                    f"Wortform {form_id} ist nicht mit Lexem {entry_id} verknüpft",
+                )
+        for sense_id in sense_ids:
+            row = conn.execute(
+                "SELECT id FROM meanings WHERE id = ? AND lexeme_id = ?",
+                (sense_id, entry_id),
+            ).fetchone()
+            if not row:
+                raise HTTPException(
+                    404,
+                    f"Sinn {sense_id} gehört nicht zu Lexem {entry_id}",
+                )
+        lemma = (body.lemma or source_lex["lemma"] or "").strip()
+        if not lemma:
+            raise HTTPException(400, "lemma konnte nicht bestimmt werden")
+        word_class = body.word_class or source_lex["word_class"] or ""
+        cur = conn.execute(
+            "INSERT INTO lexemes (language, lemma, word_class, status, source)"
+            " VALUES (?, ?, ?, 'provisional', ?)",
+            (source_lex["language"], lemma, word_class, body.source),
+        )
+        new_id = cur.lastrowid
+        moved_readings = []
+        for form_id in form_ids:
+            reading_id = _reassign_form(
+                conn, entry_id, form_id, new_id, body.source
+            )
+            moved_readings.append(
+                {"form_id": form_id, "target_reading_id": reading_id}
+            )
+        for sense_id in sense_ids:
+            _reassign_meaning(conn, sense_id, new_id, body.source)
+        stamp = now_str(0)
+        reason = body.reason or "Lexem aufgeteilt"
+        source_history = _attrs(source_lex).get("split_history") or []
+        if not isinstance(source_history, list):
+            source_history = []
+        source_history.append({
+            "at": stamp,
+            "into": new_id,
+            "reason": reason,
+            "source": body.source,
+            "moved_form_ids": form_ids,
+            "moved_sense_ids": sense_ids,
+        })
+        split_into = _attrs(source_lex).get("split_into") or []
+        if not isinstance(split_into, list):
+            split_into = []
+        if new_id not in split_into:
+            split_into.append(new_id)
+        _patch_lexeme_attrs(
+            conn,
+            entry_id,
+            {
+                "split_into": split_into,
+                "split_history": source_history,
+            },
+        )
+        _patch_lexeme_attrs(
+            conn,
+            new_id,
+            {
+                "split_from": entry_id,
+                "split_at": stamp,
+                "split_reason": reason,
+                "split_source": body.source,
+                "moved_form_ids": form_ids,
+                "moved_sense_ids": sense_ids,
+            },
+        )
+        _mark_lexemes_for_review(
+            conn,
+            [entry_id, new_id],
+            reason,
+            body.source,
+            form_ids,
+        )
+        conn.commit()
+        return {
+            "ok": True,
+            "entry_id": entry_id,
+            "new_entry_id": new_id,
+            "moved_form_ids": form_ids,
+            "moved_sense_ids": sense_ids,
+            "moved_readings": moved_readings,
+            "status": "provisional",
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/lexemes/merge-trace-queue")
+def lexemes_merge_trace_queue(
+    language: str = Query(min_length=2, max_length=8),
+    limit: int = Query(default=50, le=200),
+):
+    """Zusammengeführte Lexem-Spuren zur Nachprüfung der Bestandskorrektur."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT l.id AS entry_id, l.language, l.lemma, l.word_class,"
+            " l.status, l.source, l.attrs,"
+            " COALESCE((SELECT w.word FROM readings r"
+            "           JOIN word_forms w ON w.id = r.form_id"
+            "           WHERE r.lexeme_id = l.id ORDER BY r.id LIMIT 1),"
+            "          l.lemma) AS word"
+            " FROM lexemes l"
+            " WHERE l.language = ? AND l.status = 'merged'"
+            " ORDER BY l.id DESC LIMIT ?",
+            (language.lower(), limit),
+        ).fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            attrs = _attrs(row)
+            item["merged_into"] = attrs.get("merged_into")
+            item["merged_at"] = attrs.get("merged_at")
+            item["merged_reason"] = attrs.get("merged_reason")
+            item["merged_source"] = attrs.get("merged_source")
+            item["merged_form_ids"] = attrs.get("merged_form_ids") or []
+            item["merged_sense_ids"] = attrs.get("merged_sense_ids") or []
+            item["merge_history"] = attrs.get("merge_history") or []
+            item.pop("attrs", None)
+            out.append(item)
+        return {"rows": out}
     finally:
         conn.close()
 

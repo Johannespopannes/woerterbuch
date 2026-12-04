@@ -566,3 +566,242 @@ def test_sense_reassign_erhaelt_definitionen_und_bilder():
     target_row = next(x for x in queue if x["entry_id"] == target)
     assert source_row["review_requested_source"] == "test-sense-transfer"
     assert target_row["review_requested_reason"] == "Sinn gehoert zum anderen Lexem"
+
+
+def test_lexeme_merge_haengt_bestand_verlustfrei_um():
+    links = {}
+    forms = {}
+    for wort in ("LexMergeQuelle", "LexMergeZiel"):
+        r = client.post(
+            "/word-forms/batch",
+            json={"forms": [{"word": wort, "language": "de"}]},
+            headers=KEY)
+        assert r.status_code == 200, r.text
+        form = client.get(
+            "/word-forms", params={"language": "de", "prefix": wort}
+        ).json()[0]
+        forms[wort] = form["form_id"]
+        links[wort] = client.post(
+            "/lexemes/analyze",
+            json={"form_id": form["form_id"], "lemma": wort,
+                  "word_class": "Substantiv", "definition": f"def-{wort}",
+                  "source": "test-analyse"},
+            headers=KEY).json()["id"]
+    source = links["LexMergeQuelle"]
+    target = links["LexMergeZiel"]
+    sid = client.post(
+        f"/entries/{source}/senses",
+        json={"label": "übernommener Sinn", "word_class": "Substantiv"},
+        headers=KEY).json()["sense_id"]
+    client.put(
+        f"/senses/{sid}/definitions",
+        json={"lang": "de", "text": "bleibt nach Merge"},
+        headers=KEY)
+    client.post(
+        f"/entries/{source}/source-links",
+        json={"kind": "wiktionary",
+              "url": "https://example.org/lexmergequelle"},
+        headers=KEY)
+    conn = db.get_conn()
+    try:
+        reading = conn.execute(
+            "SELECT id FROM readings WHERE form_id = ? AND lexeme_id = ?",
+            (forms["LexMergeQuelle"], source),
+        ).fetchone()
+        conn.execute(
+            "INSERT INTO reading_audio (reading_id, voice, length_scale, filename)"
+            " VALUES (?, 'thorsten', 1.0, 'de-lexmergequelle.wav')",
+            (reading["id"],),
+        )
+        conn.execute(
+            "INSERT INTO lexeme_images (lexeme_id, filename, is_main)"
+            " VALUES (?, 'de-lexmergequelle.png', 1)",
+            (source,),
+        )
+        conn.execute(
+            "INSERT INTO lexeme_examples (lexeme_id, form_id, text, source)"
+            " VALUES (?, ?, 'Beispiel aus der Quelle.', 'test')",
+            (source, forms["LexMergeQuelle"]),
+        )
+        conn.execute(
+            "INSERT INTO ratings (lexeme_id, understood, image, kind, session_id)"
+            " VALUES (?, 1, 'de-lexmergequelle.png', 'image', 'merge-sess')",
+            (source,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    r = client.post(
+        f"/entries/{source}/merge",
+        json={"target_entry_id": target,
+              "reason": "Doppelanlage zusammenführen",
+              "source": "test-merge"},
+        headers=KEY)
+    assert r.status_code == 202, r.text
+    body = r.json()
+    assert body["source_status"] == "merged"
+    assert forms["LexMergeQuelle"] in body["moved_form_ids"]
+    assert sid in body["moved_sense_ids"]
+    assert body["assets"]["images_copied"] == 1
+    assert body["assets"]["ratings_moved"] == 1
+    source_bundle = client.get(
+        "/wortdaten", params={"word": "LexMergeQuelle", "language": "de"}
+    ).json()
+    assert [lex["id"] for lex in source_bundle["lexemes"]] == [target]
+    target_lex = source_bundle["lexemes"][0]
+    assert any(
+        a["filename"] == "de-lexmergequelle.wav"
+        for rd in target_lex["readings"] for a in rd["audio"]
+    )
+    senses = client.get(f"/entries/{target}/senses").json()["senses"]
+    assert any(s["id"] == sid and s["definitions"]["de"] == "bleibt nach Merge"
+               for s in senses)
+    conn = db.get_conn()
+    try:
+        link = conn.execute(
+            "SELECT url FROM source_links WHERE lexeme_id = ? AND kind = ?",
+            (target, "wiktionary"),
+        ).fetchone()
+        assert link["url"] == "https://example.org/lexmergequelle"
+        img = conn.execute(
+            "SELECT 1 FROM lexeme_images WHERE lexeme_id = ? AND filename = ?",
+            (target, "de-lexmergequelle.png"),
+        ).fetchone()
+        assert img is not None
+        # Quellbild bleibt als Spur erhalten
+        src_img = conn.execute(
+            "SELECT 1 FROM lexeme_images WHERE lexeme_id = ? AND filename = ?",
+            (source, "de-lexmergequelle.png"),
+        ).fetchone()
+        assert src_img is not None
+        rating = conn.execute(
+            "SELECT 1 FROM ratings WHERE lexeme_id = ? AND image = ?",
+            (target, "de-lexmergequelle.png"),
+        ).fetchone()
+        assert rating is not None
+        example = conn.execute(
+            "SELECT text FROM lexeme_examples WHERE lexeme_id = ?",
+            (target,),
+        ).fetchone()
+        assert example["text"] == "Beispiel aus der Quelle."
+        src = conn.execute(
+            "SELECT status, attrs FROM lexemes WHERE id = ?", (source,)
+        ).fetchone()
+        assert src["status"] == "merged"
+        attrs = __import__("json").loads(src["attrs"])
+        assert attrs["merged_into"] == target
+        assert sid in attrs["merged_sense_ids"]
+        tgt = conn.execute(
+            "SELECT attrs FROM lexemes WHERE id = ?", (target,)
+        ).fetchone()
+        tgt_attrs = __import__("json").loads(tgt["attrs"])
+        assert source in tgt_attrs["merged_from"]
+    finally:
+        conn.close()
+    queue = client.get(
+        "/lexemes/merge-trace-queue", params={"language": "de", "limit": 100}
+    ).json()["rows"]
+    row = next(x for x in queue if x["entry_id"] == source)
+    assert row["merged_into"] == target
+    assert row["merged_reason"] == "Doppelanlage zusammenführen"
+    recheck = client.get(
+        "/lexemes/recheck-queue", params={"language": "de", "limit": 200}
+    ).json()["rows"]
+    assert any(x["entry_id"] == target for x in recheck)
+    assert all(x["entry_id"] != source for x in recheck)
+
+
+def test_lexeme_split_lagert_formen_und_sinne_aus():
+    r = client.post(
+        "/word-forms/batch",
+        json={"forms": [
+            {"word": "LexSplitStamm", "language": "de"},
+            {"word": "LexSplitNeben", "language": "de"},
+        ]},
+        headers=KEY)
+    assert r.status_code == 200, r.text
+    stamm = client.get(
+        "/word-forms", params={"language": "de", "prefix": "LexSplitStamm"}
+    ).json()[0]
+    neben = client.get(
+        "/word-forms", params={"language": "de", "prefix": "LexSplitNeben"}
+    ).json()[0]
+    eid = client.post(
+        "/lexemes/analyze",
+        json={"form_id": stamm["form_id"], "lemma": "LexSplitStamm",
+              "word_class": "Substantiv", "definition": "Haupt",
+              "source": "test-analyse"},
+        headers=KEY).json()["id"]
+    # zweite Form ans selbe Lexem hängen
+    conn = db.get_conn()
+    try:
+        conn.execute(
+            "INSERT INTO readings (form_id, lexeme_id, source)"
+            " VALUES (?, ?, 'test')",
+            (neben["form_id"], eid),
+        )
+        conn.execute(
+            "INSERT INTO lexeme_forms (lexeme_id, form_id, cell)"
+            " VALUES (?, ?, '')",
+            (eid, neben["form_id"]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    keep = client.post(
+        f"/entries/{eid}/senses",
+        json={"label": "bleibt", "word_class": "Substantiv"},
+        headers=KEY).json()["sense_id"]
+    move = client.post(
+        f"/entries/{eid}/senses",
+        json={"label": "wandert", "word_class": "Substantiv"},
+        headers=KEY).json()["sense_id"]
+    client.put(
+        f"/senses/{move}/definitions",
+        json={"lang": "de", "text": "split-erhalten"},
+        headers=KEY)
+    r = client.post(
+        f"/entries/{eid}/split",
+        json={"form_ids": [neben["form_id"]], "sense_ids": [move],
+              "lemma": "LexSplitNeben",
+              "reason": "Homograph trennen", "source": "test-split"},
+        headers=KEY)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    new_id = body["new_entry_id"]
+    assert new_id != eid
+    assert body["moved_form_ids"] == [neben["form_id"]]
+    assert body["moved_sense_ids"] == [move]
+    source_senses = client.get(f"/entries/{eid}/senses").json()["senses"]
+    new_senses = client.get(f"/entries/{new_id}/senses").json()["senses"]
+    assert {s["id"] for s in source_senses} == {keep}
+    assert len(new_senses) == 1
+    assert new_senses[0]["id"] == move
+    assert new_senses[0]["definitions"]["de"] == "split-erhalten"
+    neben_bundle = client.get(
+        "/wortdaten", params={"word": "LexSplitNeben", "language": "de"}
+    ).json()
+    assert [lex["id"] for lex in neben_bundle["lexemes"]] == [new_id]
+    stamm_bundle = client.get(
+        "/wortdaten", params={"word": "LexSplitStamm", "language": "de"}
+    ).json()
+    assert [lex["id"] for lex in stamm_bundle["lexemes"]] == [eid]
+    conn = db.get_conn()
+    try:
+        src = conn.execute(
+            "SELECT attrs FROM lexemes WHERE id = ?", (eid,)
+        ).fetchone()
+        neu = conn.execute(
+            "SELECT attrs FROM lexemes WHERE id = ?", (new_id,)
+        ).fetchone()
+        src_attrs = __import__("json").loads(src["attrs"])
+        neu_attrs = __import__("json").loads(neu["attrs"])
+        assert new_id in src_attrs["split_into"]
+        assert neu_attrs["split_from"] == eid
+        assert neu_attrs["moved_sense_ids"] == [move]
+    finally:
+        conn.close()
+    queue = client.get(
+        "/lexemes/recheck-queue", params={"language": "de", "limit": 200}
+    ).json()["rows"]
+    assert {x["entry_id"] for x in queue} >= {eid, new_id}
