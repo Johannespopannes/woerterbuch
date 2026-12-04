@@ -228,6 +228,34 @@ def test_translation_review_queue_priorisiert_provisorische_ziele():
     assert row["source_hints"][0]["language"] == "de"
 
 
+def test_translation_conflict_queue_zeigt_mehrdeutige_ziele():
+    quelle = _eintrag("ConflictQuelle", "de", "x")
+    sid = _sinn(quelle, "Sinn")
+    client.put(f"/senses/{sid}/definitions",
+               json={"lang": "de", "text": "Beschreibung"}, headers=KEY)
+    ziel = _eintrag("ConflictTarget", "en", "x")
+    zs1 = _sinn(ziel, "erste Zielbedeutung")
+    zs2 = _sinn(ziel, "zweite Zielbedeutung")
+    client.put(f"/senses/{zs1}/definitions",
+               json={"lang": "en", "text": "first"}, headers=KEY)
+    client.put(f"/senses/{zs2}/definitions",
+               json={"lang": "en", "text": "second"}, headers=KEY)
+    r = client.post(
+        f"/senses/{sid}/translations",
+        json={"entry_id": ziel, "target_sense_id": zs1, "source": "test"},
+        headers=KEY,
+    )
+    assert r.status_code == 201, r.text
+    rows = client.get(
+        "/senses/translation-conflict-queue",
+        params={"from": "de", "to": "en", "limit": 50},
+    ).json()["rows"]
+    row = next(r for r in rows if r["sense_id"] == sid)
+    assert row["target_sense_count"] == 2
+    assert row["target_sense_id"] == zs1
+    assert {x["sense_id"] for x in row["candidate_target_senses"]} == {zs1, zs2}
+
+
 def test_translation_anzeige_nutzt_lesart_statt_id_gleichheit():
     r = client.post(
         "/word-forms/batch",
@@ -443,6 +471,23 @@ def test_bildqueue_arbeitet_auf_geprueften_bedeutungen():
     row = next(x for x in rows if x["sense_id"] == sid)
     assert row["entry_id"] == eid
     assert row["label"] == "Gegenstand"
+
+
+def test_synonyme_erscheinen_an_bedeutung():
+    eid = _eintrag("Synwort", "de", "x")
+    s1 = _sinn(eid, "schnell")
+    s2 = _sinn(eid, "rasch")
+    r = client.post(
+        f"/senses/{s1}/synonyms",
+        json={"target_sense_id": s2, "source": "test"},
+        headers=KEY,
+    )
+    assert r.status_code == 201, r.text
+    senses = client.get(f"/entries/{eid}/senses").json()["senses"]
+    syns = next(x for x in senses if x["id"] == s1)["synonyms"]
+    assert len(syns) == 1
+    assert syns[0]["sense_id"] == s2
+    assert syns[0]["label"] == "rasch"
 
 
 def test_bildqueue_zeigt_wiederverwendbare_bedeutungsbilder():

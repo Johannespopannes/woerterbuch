@@ -1960,6 +1960,13 @@ class SenseLinkIn(BaseModel):
     source: str = Field(default="manual", max_length=40)
 
 
+class PronunciationIn(BaseModel):
+    form_id: int | None = None
+    transcription: str = Field(min_length=1, max_length=200)
+    note: str = Field(default="", max_length=300)
+    source: str = Field(default="model", max_length=40)
+
+
 class SenseImageIn(BaseModel):
     filename: str = Field(min_length=1, max_length=255)
     assign: bool = True  # False = Zuordnung aufheben
@@ -1967,6 +1974,11 @@ class SenseImageIn(BaseModel):
 
 class SenseImageReuseIn(BaseModel):
     source_sense_id: int | None = None
+
+
+class SenseSynonymIn(BaseModel):
+    target_sense_id: int
+    source: str = Field(default="model", max_length=40)
 
 
 class SenseReviewIn(BaseModel):
@@ -2013,6 +2025,26 @@ def _senses_fuer_eintrag(conn, entry_id: int) -> list[dict]:
         imgs = conn.execute(
             "SELECT filename FROM meaning_images WHERE meaning_id = ?"
             " ORDER BY id", (sid,)).fetchall()
+        syns = conn.execute(
+            "SELECT sm.id AS sense_id, sm.lexeme_id AS entry_id,"
+            " COALESCE((SELECT w.word FROM readings r"
+            "           JOIN word_forms w ON w.id = r.form_id"
+            "           WHERE r.lexeme_id = sl.id"
+            "           ORDER BY r.id LIMIT 1), sl.lemma) AS word,"
+            " COALESCE((SELECT w.language FROM readings r"
+            "           JOIN word_forms w ON w.id = r.form_id"
+            "           WHERE r.lexeme_id = sl.id"
+            "           ORDER BY r.id LIMIT 1), sl.language) AS language,"
+            " sm.label, sm.status"
+            " FROM meaning_synonyms ms"
+            " JOIN meanings sm ON sm.id = CASE"
+            "   WHEN ms.a_meaning_id = ? THEN ms.b_meaning_id"
+            "   ELSE ms.a_meaning_id END"
+            " JOIN lexemes sl ON sl.id = sm.lexeme_id"
+            " WHERE ms.a_meaning_id = ? OR ms.b_meaning_id = ?"
+            " ORDER BY language, word, sm.id",
+            (sid, sid, sid),
+        ).fetchall()
         out.append({
             "id": sid, "label": s["label"],
             "word_class": s["word_class"],
@@ -2021,6 +2053,7 @@ def _senses_fuer_eintrag(conn, entry_id: int) -> list[dict]:
             "definitions": {d["lang"]: d["text"] for d in defs},
             "def_sources": {d["lang"]: d["source"] for d in defs},
             "translations": [dict(t) for t in trans],
+            "synonyms": [dict(x) for x in syns],
             "links": [dict(l) for l in links],
             "images": [i["filename"] for i in imgs],
         })
@@ -2427,6 +2460,75 @@ def senses_translation_review_queue(
         conn.close()
 
 
+@app.get("/senses/translation-conflict-queue")
+def senses_translation_conflict_queue(
+    frm: str = Query(min_length=2, max_length=8, alias="from"),
+    to: str = Query(min_length=2, max_length=8),
+    limit: int = Query(default=50, le=200),
+):
+    """Übersetzungsziele mit konkurrierenden oder provisorischen Zielsinne."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT m.id AS sense_id, m.label, m.word_class,"
+            " sd.text AS text, l.id AS entry_id, w.word, w.language,"
+            " tm.id AS target_sense_id, tm.label AS target_label,"
+            " tm.status AS target_status, tl.id AS target_entry_id,"
+            " COALESCE((SELECT tw.word FROM readings tr"
+            "           JOIN word_forms tw ON tw.id = tr.form_id"
+            "           WHERE tr.lexeme_id = tl.id ORDER BY tr.id LIMIT 1),"
+            "          tl.lemma) AS target_word,"
+            " (SELECT COUNT(*) FROM meanings tx"
+            "  WHERE tx.lexeme_id = tl.id AND tx.status <> 'rejected')"
+            "    AS target_sense_count"
+            " FROM meaning_translations t"
+            " JOIN meanings m ON m.id = t.from_meaning_id"
+            " JOIN meaning_definitions sd ON sd.meaning_id = m.id"
+            "  AND sd.lang = ?"
+            " JOIN lexemes l ON l.id = m.lexeme_id"
+            " JOIN readings rw ON rw.id = (SELECT r0.id FROM readings r0"
+            "   WHERE r0.lexeme_id = l.id ORDER BY r0.id LIMIT 1)"
+            " JOIN word_forms w ON w.id = rw.form_id"
+            " JOIN meanings tm ON tm.id = t.to_meaning_id"
+            " JOIN lexemes tl ON tl.id = tm.lexeme_id"
+            " WHERE w.language = ?"
+            " AND EXISTS (SELECT 1 FROM readings tr"
+            "   JOIN word_forms tw ON tw.id = tr.form_id"
+            "   WHERE tr.lexeme_id = tl.id AND tw.language = ?)"
+            " AND (tm.status = 'provisional' OR"
+            "      (SELECT COUNT(*) FROM meanings tx"
+            "       WHERE tx.lexeme_id = tl.id AND tx.status <> 'rejected') > 1)"
+            " ORDER BY CASE WHEN tm.status = 'provisional' THEN 0 ELSE 1 END,"
+            " target_sense_count DESC, m.id, tm.id LIMIT ?",
+            (frm.lower(), frm.lower(), to.lower(), limit),
+        ).fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            item["candidate_target_senses"] = [
+                {
+                    "sense_id": r["sense_id"],
+                    "label": r["label"],
+                    "status": r["status"],
+                    "definition": r["definition"],
+                }
+                for r in conn.execute(
+                    "SELECT tm.id AS sense_id, tm.label, tm.status,"
+                    " COALESCE((SELECT td.text FROM meaning_definitions td"
+                    "           WHERE td.meaning_id = tm.id AND td.lang = ? LIMIT 1),"
+                    "          '') AS definition"
+                    " FROM meanings tm"
+                    " WHERE tm.lexeme_id = ? AND tm.status <> 'rejected'"
+                    " ORDER BY CASE WHEN tm.id = ? THEN 0 ELSE 1 END, tm.id",
+                    (to.lower(), row["target_entry_id"], row["target_sense_id"]),
+                ).fetchall()
+            ]
+            out.append(item)
+        return {"rows": out}
+    finally:
+        conn.close()
+
+
 @app.get("/senses/etym-queue")
 def senses_etym_queue(language: str = Query(min_length=2, max_length=8),
                       limit: int = Query(default=50, le=200)):
@@ -2620,6 +2722,114 @@ def put_sense_link(sense_id: int, body: SenseLinkIn,
             (sense_id, kind, url, body.claim.strip(), body.source))
         conn.commit()
         return {"ok": True, "sense_id": sense_id, "kind": kind}
+    finally:
+        conn.close()
+
+
+@app.post("/senses/{sense_id}/synonyms", status_code=201)
+def add_sense_synonym(sense_id: int, body: SenseSynonymIn,
+                      _=Depends(require_api_key)):
+    """Synonymie zwischen zwei Bedeutungen derselben Sprache festhalten."""
+    if body.target_sense_id == sense_id:
+        raise HTTPException(409, "Ein Sinn kann nicht sein eigenes Synonym sein")
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT m.id, l.language FROM meanings m"
+            " JOIN lexemes l ON l.id = m.lexeme_id WHERE m.id = ?",
+            (sense_id,),
+        ).fetchone()
+        target = conn.execute(
+            "SELECT m.id, l.language FROM meanings m"
+            " JOIN lexemes l ON l.id = m.lexeme_id WHERE m.id = ?",
+            (body.target_sense_id,),
+        ).fetchone()
+        if not row or not target:
+            raise HTTPException(404, "Sinn nicht gefunden")
+        if row["language"] != target["language"]:
+            raise HTTPException(409, "Synonyme müssen derselben Sprache angehören")
+        a_id, b_id = sorted((sense_id, body.target_sense_id))
+        dup = conn.execute(
+            "SELECT 1 FROM meaning_synonyms"
+            " WHERE a_meaning_id = ? AND b_meaning_id = ?",
+            (a_id, b_id),
+        ).fetchone()
+        if dup:
+            raise HTTPException(409, "Synonym-Verknüpfung existiert bereits")
+        conn.execute(
+            "INSERT INTO meaning_synonyms (a_meaning_id, b_meaning_id, source)"
+            " VALUES (?, ?, ?)",
+            (a_id, b_id, body.source),
+        )
+        conn.commit()
+        return {"ok": True, "sense_id": sense_id,
+                "target_sense_id": body.target_sense_id}
+    finally:
+        conn.close()
+
+
+@app.post("/entries/{entry_id}/pronunciations", status_code=201)
+def add_pronunciation(entry_id: int, body: PronunciationIn,
+                      _=Depends(require_api_key)):
+    """Aussprachevariante an eine konkrete Lesart hängen."""
+    conn = get_conn()
+    try:
+        lex = conn.execute(
+            "SELECT id FROM lexemes WHERE id = ?",
+            (entry_id,),
+        ).fetchone()
+        if not lex:
+            raise HTTPException(404, f"Eintrag {entry_id} nicht gefunden")
+        form = None
+        if body.form_id is not None:
+            form = conn.execute(
+                "SELECT w.id, w.word FROM word_forms w"
+                " JOIN readings r ON r.form_id = w.id"
+                " WHERE w.id = ? AND r.lexeme_id = ?",
+                (body.form_id, entry_id),
+            ).fetchone()
+            if not form:
+                raise HTTPException(
+                    404,
+                    f"Wortform {body.form_id} ist nicht mit Eintrag {entry_id} verknüpft",
+                )
+        else:
+            form = _head_form_for_lexeme(conn, entry_id)
+            if not form:
+                raise HTTPException(404, f"Eintrag {entry_id} hat keine Lesart")
+        reading = _lesart_fuer(conn, form["id"], entry_id)
+        if not reading:
+            conn.execute(
+                "INSERT OR IGNORE INTO readings (form_id, lexeme_id, source)"
+                " VALUES (?, ?, ?)",
+                (form["id"], entry_id, body.source),
+            )
+            reading = _lesart_fuer(conn, form["id"], entry_id)
+        dup = conn.execute(
+            "SELECT 1 FROM pronunciations"
+            " WHERE reading_id = ? AND transcription = ?",
+            (reading["id"], body.transcription.strip()),
+        ).fetchone()
+        if dup:
+            raise HTTPException(409, "Aussprachevariante existiert bereits")
+        conn.execute(
+            "INSERT INTO pronunciations (reading_id, transcription, note, source)"
+            " VALUES (?, ?, ?, ?)",
+            (
+                reading["id"],
+                body.transcription.strip(),
+                body.note.strip(),
+                body.source,
+            ),
+        )
+        conn.commit()
+        return {
+            "ok": True,
+            "entry_id": entry_id,
+            "form_id": form["id"],
+            "reading_id": reading["id"],
+            "transcription": body.transcription.strip(),
+        }
     finally:
         conn.close()
 

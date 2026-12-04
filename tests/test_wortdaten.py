@@ -364,6 +364,37 @@ def test_bilder_neu_nutzt_lesart_statt_id_gleichheit():
     assert row["language"] == "de"
 
 
+def test_pronunciation_endpoint_haengt_variante_an_lesart():
+    r = client.post(
+        "/word-forms/batch",
+        json={"forms": [{"word": "AusspracheVar", "language": "de"}]},
+        headers=KEY)
+    assert r.status_code == 200, r.text
+    form = client.get(
+        "/word-forms", params={"language": "de", "prefix": "AusspracheVar"}
+    ).json()[0]
+    r = client.post(
+        "/lexemes/analyze",
+        json={"form_id": form["form_id"], "lemma": "AusspracheVar",
+              "word_class": "Substantiv", "definition": "x",
+              "source": "test-analyse"},
+        headers=KEY)
+    assert r.status_code == 201, r.text
+    eid = r.json()["id"]
+    r = client.post(
+        f"/entries/{eid}/pronunciations",
+        json={"form_id": form["form_id"], "transcription": "aUs",
+              "note": "IPA-Variante", "source": "test-pron"},
+        headers=KEY)
+    assert r.status_code == 201, r.text
+    bundle = client.get(
+        "/wortdaten", params={"word": "AusspracheVar", "language": "de"}
+    ).json()
+    prons = bundle["lexemes"][0]["readings"][0]["pronunciations"]
+    assert prons[0]["transcription"] == "aUs"
+    assert prons[0]["note"] == "IPA-Variante"
+
+
 def test_wortform_und_lexem_ids_sind_unabhaengig():
     r = client.post(
         "/word-forms/batch",
