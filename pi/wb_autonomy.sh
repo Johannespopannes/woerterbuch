@@ -5,8 +5,16 @@
 set -u
 cd "$(dirname "$0")/.."
 
+# DB/API-Env aus Repo-.env (kein Überschreiben vorhandener Prozess-Env)
+if [[ -f .env ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  . ./.env
+  set +a
+fi
+
 if [[ -z "${DICT_API_KEY:-}" ]]; then
-  DICT_API_KEY="$(sed -n 's/^API_KEY=//p' .env 2>/dev/null | head -1)"
+  DICT_API_KEY="${API_KEY:-}"
 fi
 if [[ -z "${DICT_API_KEY:-}" ]]; then
   echo "!! DICT_API_KEY fehlt (.env ohne API_KEY=)" >&2

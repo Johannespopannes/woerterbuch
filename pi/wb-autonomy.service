@@ -7,6 +7,9 @@ Wants=network-online.target
 Type=simple
 User=johannes
 WorkingDirectory=/home/johannes/woerterbuch
+# Secrets nur aus Repo-.env via wb_autonomy.sh — hier keine Token-Dateien.
+Environment=WB_AUTONOMY_SLEEP_S=45
+Environment=WB_AUTONOMY_INFLIGHT=3
 ExecStart=/bin/bash /home/johannes/woerterbuch/pi/wb_autonomy.sh
 Restart=always
 RestartSec=30
