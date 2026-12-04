@@ -188,14 +188,17 @@ async function next(retried) {
   currentNonce = current.nonce || null;
   bild.src = '/bilder/' + current.image;
   wort.textContent = current.word;
-  sprache.textContent = current.language;
+  sprache.textContent = WB.sprachName(current.language) || current.language;
   // Bedeutung erst auf Wunsch einblenden (mehrdeutige Begriffe)
   const defbtn = document.getElementById('defbtn');
   const defbox = document.getElementById('defbox');
   defbox.hidden = true;
   defbtn.hidden = !current.definition;
   defbtn.textContent = 'Bedeutung anzeigen';
-  defbox.textContent = current.definition || '';
+  defbox.innerHTML = '';
+  if (current.definition) {
+    WB.linkifyInto(defbox, WB.stripWortart(current.definition), current.language);
+  }
   document.getElementById('hinweis').textContent = '';
   renderStrip();
 }

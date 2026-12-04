@@ -91,8 +91,8 @@
   <a href="/">Zur Suche</a> · <a href="/verzeichnis">Stichwortverzeichnis</a> · <a href="/bewerten">Bilder bewerten</a> · <a href="/impressum">Impressum</a> · <a href="/datenschutz">Datenschutz</a>
 </footer>
 
+<script src="/wb.js"></script>
 <script>
-const LANG_NAMES = { de: 'Deutsch', en: 'Englisch', fr: 'Französisch', es: 'Spanisch', it: 'Italienisch', ar: 'Arabisch', tn: 'Tunesisch', tlh: 'Klingonisch', ru: 'Russisch', zh: 'Chinesisch', ja: 'Japanisch', hi: 'Hindi' };
 const LOCALES = { de: 'de-DE', en: 'en-GB', fr: 'fr-FR', es: 'es-ES', it: 'it-IT', ar: 'ar', tn: 'ar-TN', ru: 'ru-RU', zh: 'zh-CN', ja: 'ja-JP', hi: 'hi-IN' };
 
 // Akzente, die auf den Basisbuchstaben gefaltet werden (API-Prefix ist
@@ -192,7 +192,8 @@ function showTip(anchor, entry) {
   const w = document.createElement('b');
   w.textContent = entry.word;
   tip.appendChild(w);
-  tip.appendChild(document.createTextNode(' — ' + (entry.definition || '')));
+  tip.appendChild(document.createTextNode(
+    ' — ' + WB.stripWortart(entry.definition || '')));
   tip.style.display = 'block';
   const r = anchor.getBoundingClientRect();
   const maxX = window.scrollX + document.documentElement.clientWidth - tip.offsetWidth - 8;
@@ -272,7 +273,7 @@ async function loadWords(display, prefixes, btn) {
     if (e.definition) {
       const d = document.createElement('small');
       d.className = 'def';
-      linkify(d, e.definition, lang);
+      linkify(d, WB.stripWortart(e.definition), lang);
       s.appendChild(d);
     }
     wordsBox.appendChild(s);
@@ -296,7 +297,7 @@ async function init() {
   for (const l of langs) {
     const b = document.createElement('button');
     b.innerHTML = '';
-    b.textContent = LANG_NAMES[l.language] || l.language.toUpperCase();
+    b.textContent = WB.sprachName(l.language) || l.language.toUpperCase();
     const small = document.createElement('small');
     small.textContent = l.count.toLocaleString('de-DE');
     b.appendChild(small);

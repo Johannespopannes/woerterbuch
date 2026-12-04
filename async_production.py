@@ -30,6 +30,8 @@ from harvester import (
     api_patch,
     api_post,
 )
+from sense_etym import PROMPT as ETYM_ITEM_PROMPT
+from sense_etym import beleg_texte_holen
 
 # Modell für Inferenz-Jobs (Cloud-Default laut AGENTS)
 INFER_MODEL = os.environ.get("MODEL_NAME", "mistral-large-4:cloud")
@@ -502,14 +504,60 @@ def _parse_translate_obj(raw: str) -> dict[str, list[dict]]:
         for e in eintraege:
             if isinstance(e, dict) and e.get("wort"):
                 liste.append({
-                    "wort": str(e["wort"]).strip().lower(),
+                    "wort": str(e["wort"]).strip(),
                     "ungefaehr": bool(e.get("ungefaehr")),
                 })
             elif isinstance(e, str) and e.strip() and e.strip() != "?":
-                liste.append({"wort": e.strip().lower(), "ungefaehr": False})
+                liste.append({"wort": e.strip(), "ungefaehr": False})
         if liste:
             erg[str(k)] = liste
     return erg
+
+
+def lookup_or_create_entry(word: str, language: str) -> dict | None:
+    """Zielwort finden; fehlt es, provisionalen Eintrag anlegen und verknüpfen."""
+    w = (word or "").strip()
+    if not w:
+        return None
+    candidates = [w]
+    low = w.lower()
+    if low not in candidates:
+        candidates.append(low)
+    titled = low[:1].upper() + low[1:] if low else w
+    if titled not in candidates:
+        candidates.append(titled)
+
+    def _lookup(cand: str) -> dict | None:
+        try:
+            return api_get("/lookup?" + urllib.parse.urlencode({
+                "word": cand, "language": language,
+            }))
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            raise
+        except Exception:
+            return None
+
+    for cand in candidates:
+        hit = _lookup(cand)
+        if hit:
+            return hit
+    try:
+        created = api_post("/entries", {
+            "word": w,
+            "language": language,
+            "definition": None,
+            "source": "async-translate",
+        })
+        if created and created.get("id"):
+            return created
+    except urllib.error.HTTPError as e:
+        if e.code == 409:
+            return _lookup(w) or _lookup(low)
+    except Exception as e:
+        print(f"  ensure entry {language}:{w}: {e}", file=sys.stderr)
+    return _lookup(w) or _lookup(low)
 
 
 def dispatch_translate(
@@ -627,7 +675,7 @@ def enqueue_sense_map(
             "text": quell_sinn.get("text"),
             "candidate_ids": [s["id"] for s in sinne],
         },
-        body=build_chat_body(prompt, temperature=0, max_tokens=60),
+        body=build_chat_body(prompt, temperature=0, max_tokens=400),
         job_type="woerterbuch.infer.sense_map",
     )
 
@@ -640,21 +688,24 @@ def apply_translate_result(
 ) -> dict:
     uebers = _parse_translate_obj(raw)
     stats = {
-        "verknuepft": 0, "fehlend": 0, "doppelt": 0,
+        "verknuepft": 0, "fehlend": 0, "angelegt": 0, "doppelt": 0,
         "mehrdeutig_queued": 0, "fehler": 0, "followups": [],
     }
     for n, r in enumerate(chunk, 1):
         for ziel in uebers.get(str(n), []):
+            before = None
             try:
-                lu = api_get("/lookup?" + urllib.parse.urlencode({
+                before = api_get("/lookup?" + urllib.parse.urlencode({
                     "word": ziel["wort"], "language": to,
                 }))
             except Exception:
+                before = None
+            lu = before or lookup_or_create_entry(ziel["wort"], to)
+            if not lu or not lu.get("id"):
                 stats["fehlend"] += 1
                 continue
-            if not lu:
-                stats["fehlend"] += 1
-                continue
+            if before is None:
+                stats["angelegt"] += 1
             body = {
                 "entry_id": lu["id"],
                 "approx": ziel["ungefaehr"],
@@ -687,6 +738,8 @@ def apply_sense_map_result(payload: dict, raw: str) -> dict:
     stats = {"verknuepft": 0, "offen": 0}
     try:
         gewaehlt = obj.get("id")
+        if gewaehlt is None and "accepted_link_id" in obj:
+            gewaehlt = obj.get("accepted_link_id")
         gewaehlt = int(gewaehlt) if gewaehlt is not None else None
     except Exception:
         gewaehlt = None
@@ -705,6 +758,159 @@ def apply_sense_map_result(payload: dict, raw: str) -> dict:
     except Exception as e:
         print(f"  sense_map {payload.get('sense_id')}: {e}", file=sys.stderr)
         stats["offen"] += 1
+    return stats
+
+
+# ---------- Etymologie (Wiki lokal, Infer asynchron) ----------
+
+def build_etym_prompt(chunk: list[dict], ausschnitte: dict[int, str]
+                      ) -> tuple[str, list[int]]:
+    nummeriert = []
+    id_map: list[int] = []
+    for r in chunk:
+        sid = int(r["sense_id"])
+        a = ausschnitte.get(sid)
+        if not a:
+            continue
+        id_map.append(sid)
+        n = len(id_map)
+        nummeriert.append(
+            f"### AUFGABE {n} ###\n" + ETYM_ITEM_PROMPT.format(
+                wort=r.get("word") or "",
+                sprache=r.get("language") or "",
+                sinn=r.get("label") or "",
+                ausschnitt=a[:1500],
+            )
+        )
+    if not nummeriert:
+        return "", []
+    prompt = (
+        f"Prüfe jede der folgenden {len(nummeriert)} Aufgaben. Antworte NUR mit "
+        'einem JSON-Objekt {{"1": {{"belegt": true, "aussage": "...", "typ": '
+        '"herkunft", "unsicher": false}}, "2": {{...}}, ...}}.\n\n'
+        + "\n\n".join(nummeriert)
+    )
+    return prompt, id_map
+
+
+def dispatch_etym(
+    language: str,
+    *,
+    limit: int = 8,
+    batch_size: int = 3,
+    max_inflight: int = 1,
+) -> dict:
+    """Holt Etym-Queue, lädt Wiki/DWDS lokal, reicht Infer-Jobs ohne Warten ein."""
+    kind = "etym_batch"
+    inflight_n = count_inflight(kind)
+    slots = max(0, max_inflight - inflight_n)
+    if slots <= 0:
+        return {"dispatched": 0, "reason": "inflight_cap", "inflight": inflight_n,
+                "ohne_beleg": 0}
+
+    rows = api_get(
+        f"/senses/etym-queue?language={language}&limit={limit}"
+    ).get("rows", [])
+    if not rows:
+        return {"dispatched": 0, "reason": "queue_empty", "ohne_beleg": 0}
+
+    busy = busy_ids_for_kind(kind, "sense_id")
+    fresh = [r for r in rows if int(r.get("sense_id") or 0) not in busy]
+    dispatched = []
+    ohne_beleg = 0
+    for i in range(0, len(fresh), batch_size):
+        if len(dispatched) >= slots:
+            break
+        chunk = fresh[i:i + batch_size]
+        ausschnitte: dict[int, str] = {}
+        quellen: dict[int, list[str]] = {}
+        usable = []
+        for r in chunk:
+            sid = int(r["sense_id"])
+            try:
+                texte = beleg_texte_holen(language, r.get("word") or "")
+            except Exception:
+                texte = []
+            if not texte:
+                ohne_beleg += 1
+                continue
+            ausschnitte[sid] = "\n---\n".join(t for t, _ in texte)
+            quellen[sid] = [q for _, q in texte]
+            usable.append(r)
+        if not usable:
+            continue
+        prompt, id_map = build_etym_prompt(usable, ausschnitte)
+        if not prompt:
+            continue
+        meta = _submit_task_job(
+            kind=kind,
+            language=language,
+            payload={
+                "rows": usable,
+                "id_map": id_map,
+                "ausschnitte": {str(k): v[:2000] for k, v in ausschnitte.items()},
+                "quellen": {str(k): v for k, v in quellen.items()},
+                "model": INFER_MODEL,
+            },
+            body=build_chat_body(prompt, temperature=0, max_tokens=2500),
+            job_type="woerterbuch.infer.etym",
+            timeout_s=240,
+        )
+        if meta:
+            dispatched.append({**meta, "n": len(id_map)})
+    return {
+        "dispatched": len(dispatched),
+        "jobs": dispatched,
+        "ohne_beleg": ohne_beleg,
+        "model": INFER_MODEL,
+    }
+
+
+def apply_etym_result(language: str, payload: dict, raw: str) -> dict:
+    obj = _parse_json_obj(raw)
+    id_map = [int(x) for x in (payload.get("id_map") or [])]
+    rows_by_id = {
+        int(r["sense_id"]): r for r in (payload.get("rows") or [])
+    }
+    quellen = payload.get("quellen") or {}
+    stats = {"belegt": 0, "wortbildung": 0, "vermutung": 0, "ohne_beleg": 0}
+    seite = "https://{}.wiktionary.org/wiki/{}"
+    for n, sid in enumerate(id_map, 1):
+        v = obj.get(str(n))
+        if not isinstance(v, dict) or v.get("belegt") is not True or not v.get("aussage"):
+            stats["ohne_beleg"] += 1
+            continue
+        aussage = str(v["aussage"]).strip()[:190]
+        aussage = re.sub(r"\[\[([^]|]*\|)?([^]]*)\]\]", r"\2", aussage)
+        aussage = aussage.replace("''", "").strip()
+        if not aussage:
+            stats["ohne_beleg"] += 1
+            continue
+        typ = str(v.get("typ") or "herkunft").strip().lower()
+        unsicher = bool(v.get("unsicher"))
+        wortbildung = typ == "wortbildung"
+        qs = quellen.get(str(sid)) or quellen.get(sid) or ["wiktionary"]
+        if wortbildung:
+            beleg = "wiktionary"
+        else:
+            beleg = "dwds" if "dwds" in qs else (qs[0] if qs else "wiktionary")
+        row = rows_by_id.get(sid) or {}
+        word = row.get("word") or ""
+        try:
+            api_post(f"/senses/{sid}/links", {
+                "kind": "wortbildung" if wortbildung else "etymologie",
+                "url": seite.format(language, urllib.parse.quote(word)),
+                "claim": aussage,
+                "source": ("vermutung:" if unsicher else "verify:") + beleg,
+            })
+            stats["belegt"] += 1
+            if wortbildung:
+                stats["wortbildung"] += 1
+            if unsicher:
+                stats["vermutung"] += 1
+        except Exception as e:
+            print(f"  etym {sid}: {e}", file=sys.stderr)
+            stats["ohne_beleg"] += 1
     return stats
 
 
@@ -882,6 +1088,10 @@ def collect_infer_tasks(limit: int = 30) -> dict:
             apply_stats = apply_link_conflict_result(
                 rows[0] if rows else pl, raw,
             )
+        elif kind == "etym_batch":
+            apply_stats = apply_etym_result(
+                td.get("language") or "de", pl, raw,
+            )
         update_task(
             td["id"],
             status="done",
@@ -956,7 +1166,7 @@ def dispatch_all(
         report["reason"] = "inflight_cap"
         return report
 
-    # Priorität: Review (Bestandskorrektur) → Recheck → Translate → Link-Konflikt
+    # Priorität: Review → Recheck → Translate → Etym → Link-Konflikt
     plan: list[tuple[str, Callable[[], dict], int]] = [
         ("sense_review", lambda: dispatch_sense_review(
             language, limit=limit, batch_size=min(batch_size, 5),
@@ -976,6 +1186,14 @@ def dispatch_all(
             ),
             1,
         ))
+    plan.append((
+        "etym_batch",
+        lambda: dispatch_etym(
+            language, limit=min(limit, 6), batch_size=min(batch_size, 3),
+            max_inflight=min(1, free),
+        ),
+        1,
+    ))
     plan.append((
         "link_conflict",
         lambda: dispatch_link_conflict(
@@ -1084,6 +1302,12 @@ def main(argv: list[str] | None = None) -> int:
     p_da.add_argument("--batch-size", type=int, default=4)
     p_da.add_argument("--max-inflight", type=int, default=4)
 
+    p_de = sub.add_parser("dispatch-etym", help="Etym-Batches (Wiki lokal + Infer)")
+    p_de.add_argument("--language", default="de")
+    p_de.add_argument("--limit", type=int, default=8)
+    p_de.add_argument("--batch-size", type=int, default=3)
+    p_de.add_argument("--max-inflight", type=int, default=1)
+
     p_c = sub.add_parser("collect", help="Fertige Infer-Jobs abholen und anwenden")
     p_c.add_argument("--limit", type=int, default=30)
 
@@ -1131,6 +1355,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(dispatch_all(
             args.language, max_inflight=args.max_inflight,
             batch_size=args.batch_size, limit=args.limit,
+        ), ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "dispatch-etym":
+        print(json.dumps(dispatch_etym(
+            args.language, limit=args.limit, batch_size=args.batch_size,
+            max_inflight=args.max_inflight,
         ), ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "collect":

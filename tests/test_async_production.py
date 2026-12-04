@@ -133,7 +133,6 @@ def test_apply_sense_review_result_patched():
 
 
 def test_apply_translate_queues_sense_map_on_409():
-    posts = []
     gets = {
         "/lookup?word=bank&language=en": {"id": 55, "word": "bank"},
         "/entries/55/senses": {
@@ -145,19 +144,15 @@ def test_apply_translate_queues_sense_map_on_409():
     }
 
     def fake_get(path):
-        for k, v in gets.items():
-            if path.startswith(k.split("?")[0]) or path == k:
-                # rough match
-                if "lookup" in path:
-                    return gets["/lookup?word=bank&language=en"]
-                if "/senses" in path and path.startswith("/entries/"):
-                    return gets["/entries/55/senses"]
+        if "lookup" in path:
+            return gets["/lookup?word=bank&language=en"]
+        if "/senses" in path and path.startswith("/entries/"):
+            return gets["/entries/55/senses"]
         return {}
 
     def fake_post(path, body):
         if path.endswith("/translations") and "target_sense_id" not in body:
             raise urllib.error.HTTPError(path, 409, "conflict", hdrs=None, fp=None)
-        posts.append((path, body))
         return {"ok": True}
 
     submitted = []
@@ -176,6 +171,49 @@ def test_apply_translate_queues_sense_map_on_409():
     assert "woerterbuch.infer.sense_map" in submitted
     maps = [t for t in ap.list_tasks(status="submitted") if t["kind"] == "sense_map"]
     assert maps
+
+
+def test_apply_translate_legt_fehlendes_zielwort_an():
+    posts = []
+
+    def fake_get(path):
+        raise urllib.error.HTTPError(path, 404, "missing", hdrs=None, fp=None)
+
+    def fake_post(path, body):
+        posts.append((path, body))
+        if path == "/entries":
+            return {"id": 77, "word": body["word"]}
+        return {"ok": True}
+
+    chunk = [{"sense_id": 4, "word": "Haus", "label": "Gebäude", "text": "Wohnbau"}]
+    raw = json.dumps({"1": [{"wort": "house", "ungefaehr": False}]})
+    with patch.object(ap, "api_get", side_effect=fake_get):
+        with patch.object(ap, "api_post", side_effect=fake_post):
+            stats = ap.apply_translate_result("de", "en", chunk, raw)
+    assert stats["verknuepft"] == 1
+    assert stats["angelegt"] == 1
+    assert any(p == "/entries" for p, _ in posts)
+    assert any(p.endswith("/translations") for p, _ in posts)
+
+
+def test_apply_etym_result_schreibt_links():
+    posts = []
+    payload = {
+        "id_map": [10],
+        "rows": [{"sense_id": 10, "word": "Apfel", "label": "Frucht"}],
+        "quellen": {"10": ["wiktionary"]},
+    }
+    raw = json.dumps({
+        "1": {
+            "belegt": True, "aussage": "aus lat. malum",
+            "typ": "herkunft", "unsicher": False,
+        },
+    })
+    with patch.object(ap, "api_post", side_effect=lambda p, b: posts.append((p, b)) or {}):
+        stats = ap.apply_etym_result("de", payload, raw)
+    assert stats["belegt"] == 1
+    assert posts[0][0] == "/senses/10/links"
+    assert posts[0][1]["kind"] == "etymologie"
 
 
 def test_content_from_infer_falls_back_to_reasoning():
@@ -217,11 +255,12 @@ def test_dispatch_all_calls_multiple_kinds():
             return result
         return fn
 
-    with patch.object(ap, "count_inflight", side_effect=[0, 0, 1, 2, 3, 4, 4]):
+    with patch.object(ap, "count_inflight", side_effect=[0, 0, 1, 2, 3, 4, 4, 4]):
         with patch.object(ap, "dispatch_sense_review", side_effect=wrap("review", {"dispatched": 1})):
             with patch.object(ap, "dispatch_recheck", side_effect=wrap("recheck", {"dispatched": 1})):
                 with patch.object(ap, "dispatch_translate", side_effect=wrap("translate", {"dispatched": 1})):
-                    with patch.object(ap, "dispatch_link_conflict", side_effect=wrap("link", {"dispatched": 0})):
-                        out = ap.dispatch_all("de", max_inflight=4, limit=4)
+                    with patch.object(ap, "dispatch_etym", side_effect=wrap("etym", {"dispatched": 0})):
+                        with patch.object(ap, "dispatch_link_conflict", side_effect=wrap("link", {"dispatched": 0})):
+                            out = ap.dispatch_all("de", max_inflight=4, limit=4)
     assert "review" in calls
     assert out["dispatched_total"] >= 1
