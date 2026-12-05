@@ -996,8 +996,13 @@ def basis_css():
 @app.get("/wb.js", include_in_schema=False)
 def wb_js():
     """Gemeinsame Wörterbuch-Funktionen (siehe FUNKTIONSKATALOG.md)."""
-    return FileResponse(Path(__file__).parent / "static" / "wb.js",
-                        media_type="application/javascript")
+    # Kurzes Caching: Shared-UI-Updates sonst bleiben in Browsern hängen
+    # (Wortseite ohne Bedeutungen, wenn alte wb.js ohne renderBedeutungen).
+    return FileResponse(
+        Path(__file__).parent / "static" / "wb.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "public, max-age=60, must-revalidate"},
+    )
 
 
 @app.get("/tlh-grammatik.json", include_in_schema=False)

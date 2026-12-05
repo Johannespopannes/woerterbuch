@@ -79,7 +79,8 @@ DEFAULT_TRANSLATE_PAIRS = (("de", "en"),)
 # Transiente Infer-/Netzfehler: nicht endgültig failed, erneut einreichen.
 MAX_TRANSIENT_ATTEMPTS = int(os.environ.get("WB_INFER_RETRY", "5"))
 _TRANSIENT_MARKERS = (
-    "503", "502", "504", "429",
+    "500", "503", "502", "504", "429",
+    "internal server error",
     "service temporarily unavailable",
     "timed out", "timeout", "connection refused",
     "connection reset", "temporarily unavailable",
@@ -1277,8 +1278,18 @@ def collect_infer_tasks(limit: int = 30) -> dict:
         try:
             finished = client.get_job(jid)
         except Exception as e:
-            # Polling selbst transient → Task bleibt submitted.
-            pending.append({"task_id": td["id"], "error": str(e)[:200]})
+            err = str(e)[:500]
+            # Dauerhaft verschwundener Job (404) nicht ewig als submitted halten.
+            if "404" in err or "not found" in err.lower():
+                update_task(
+                    td["id"],
+                    status="failed",
+                    error=f"job_gone:{err}"[:500],
+                )
+                failed.append(td["id"])
+            else:
+                # Polling selbst transient → Task bleibt submitted.
+                pending.append({"task_id": td["id"], "error": err[:200]})
             continue
         job = finished.get("job") or finished
         status = job.get("status")

@@ -218,6 +218,40 @@ def test_collect_marks_503_as_retry_not_failed():
     assert any(int(t["id"]) == tid for t in retries)
 
 
+def test_collect_marks_500_as_retry():
+    tid = ap.create_task(
+        "sense_review", "de",
+        {"prompt": "x", "rows": [], "attempts": 0},
+    )
+    ap.update_task(tid, status="submitted", prozess_job_id="j_500")
+    finished = {
+        "job": {"id": "j_500", "status": "failed", "detail": {}},
+        "result": {"error_reason": "<HTTPError 500: 'Internal Server Error'>"},
+    }
+    client = MagicMock()
+    client.get_job.return_value = finished
+    with patch.object(ap.pc, "ProzessClient", return_value=client):
+        out = ap.collect_infer_tasks()
+    assert any(r["task_id"] == tid for r in out["marked_retry"])
+
+
+def test_collect_fails_gone_job_404():
+    tid = ap.create_task(
+        "sense_map", "de",
+        {"prompt": "x", "candidate_ids": [1, 2]},
+    )
+    ap.update_task(tid, status="submitted", prozess_job_id="j_gone")
+    client = MagicMock()
+    client.get_job.side_effect = Exception(
+        'prozess GET /v1/jobs/j_gone: HTTP 404 {"detail":"Not Found"}'
+    )
+    with patch.object(ap.pc, "ProzessClient", return_value=client):
+        out = ap.collect_infer_tasks()
+    assert tid in out["failed"]
+    assert any(int(t["id"]) == tid and t["status"] == "failed"
+               for t in ap.list_tasks(status="failed"))
+
+
 def test_retry_transient_resubmits_job():
     tid = ap.create_task(
         "recheck_batch", "de",
