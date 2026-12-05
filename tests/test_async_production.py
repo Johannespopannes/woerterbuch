@@ -132,6 +132,44 @@ def test_apply_sense_review_result_patched():
     assert patches[0][1]["label"] == "neu"
 
 
+def test_apply_sense_review_skips_ellipsis_placeholders():
+    patches = []
+
+    def fake_patch(path, body):
+        patches.append((path, body))
+        return {"ok": True}
+
+    # Modell liefert Schema-Platzhalter → Fallback auf bestehende Zeile.
+    chunk = [
+        {"sense_id": 9, "label": "alt", "word_class": "Adj",
+         "text": "bestehende Beschreibung"},
+    ]
+    raw = json.dumps({
+        "1": {"valid": True, "label": "...", "wortart": "...",
+              "beschreibung": "..."},
+    })
+    with patch.object(ap, "api_patch", side_effect=fake_patch):
+        stats = ap.apply_sense_review_result(chunk, raw)
+    assert stats["reviewed"] == 1
+    assert patches[0][1]["label"] == "alt"
+    assert patches[0][1]["description"] == "bestehende Beschreibung"
+
+    # Auch Bestand schon Platzhalter → offen, kein Write.
+    patches.clear()
+    bad_chunk = [
+        {"sense_id": 10, "label": "...", "word_class": "...", "text": "..."},
+    ]
+    with patch.object(ap, "api_patch", side_effect=fake_patch):
+        stats2 = ap.apply_sense_review_result(bad_chunk, raw)
+    assert stats2["offen"] == 1
+    assert stats2["reviewed"] == 0
+    assert patches == []
+    assert ap._is_ellipsis_placeholder("...")
+    assert ap._is_ellipsis_placeholder("…")
+    assert ap._is_placeholder_text("...")
+    assert not ap._is_placeholder_text("Frucht")
+
+
 def test_apply_translate_queues_sense_map_on_ambiguity():
     """Mehrere Zielsinne → Sense-Map ohne Umweg über 409."""
     gets = {

@@ -14,10 +14,29 @@ PROMPT = (
     "Erfundene, bloß aus der Schreibweise abgeleitete oder nicht belastbar "
     "belegte Bedeutungen sind valid=false. Korrigiere bei valid=true Glosse, "
     "Wortart und eine präzise Beschreibung in der Sprache des Worts. "
-    "Antworte NUR als JSON-Objekt mit den Nummern als Schlüsseln: "
-    '{"1":{"valid":true,"label":"...","wortart":"...",'
-    '"beschreibung":"..."},"2":{"valid":false}}.\n\n'
+    "Keine Platzhalter, keine Auslassungspunkte. "
+    "Antworte NUR als JSON-Objekt mit den Nummern als Schlüsseln, z.B. "
+    '{"1":{"valid":true,"label":"Glosse","wortart":"Substantiv",'
+    '"beschreibung":"präzise Definition"},"2":{"valid":false}}.\n\n'
 )
+
+
+def _is_ellipsis_placeholder(value: str | None) -> bool:
+    text = (value or "").strip()
+    if not text:
+        return False
+    normalized = (
+        text.replace("…", ".")
+        .replace("․", ".")
+        .replace("_", "")
+        .replace("-", "")
+        .replace(" ", "")
+    )
+    return bool(normalized) and set(normalized) <= {"."}
+
+
+def _is_placeholder_text(value: str | None) -> bool:
+    return not (value or "").strip() or _is_ellipsis_placeholder(value)
 
 
 def pruefen(model: str, rows: list[dict]) -> dict:
@@ -55,16 +74,35 @@ def _review_rows(model: str, rows: list[dict], batch: int, delay: float,
                 stats["offen"] += 1
                 continue
             valid = result["valid"]
+            raw_label = result.get("label")
+            raw_wortart = result.get("wortart")
+            raw_beschr = result.get("beschreibung")
+            if _is_ellipsis_placeholder(str(raw_label or "")):
+                raw_label = None
+            if _is_ellipsis_placeholder(str(raw_wortart or "")):
+                raw_wortart = None
+            if _is_ellipsis_placeholder(str(raw_beschr or "")):
+                raw_beschr = None
+            label = str(raw_label or row.get("label") or "")[:200]
+            word_class = str(raw_wortart or row.get("word_class") or "")[:40]
+            description = str(
+                raw_beschr
+                or row.get("text")
+                or row.get("definition")
+                or "")[:1000]
+            if valid and (
+                _is_placeholder_text(label)
+                or _is_placeholder_text(word_class)
+                or _is_ellipsis_placeholder(description)
+                or not description.strip()
+            ):
+                stats["offen"] += 1
+                continue
             api_patch(f"/senses/{row['sense_id']}/review", {
                 "valid": valid,
-                "label": str(result.get("label") or row.get("label") or "")[:200],
-                "word_class": str(
-                    result.get("wortart") or row.get("word_class") or "")[:40],
-                "description": str(
-                    result.get("beschreibung")
-                    or row.get("text")
-                    or row.get("definition")
-                    or "")[:1000],
+                "label": label,
+                "word_class": word_class,
+                "description": description,
                 "source": f"{source_prefix}:{model}"[:40],
             })
             stats["reviewed" if valid else "rejected"] += 1

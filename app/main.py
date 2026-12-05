@@ -3125,6 +3125,21 @@ class SenseReviewIn(BaseModel):
     source: str = Field(default="sense-review", max_length=40)
 
 
+def _is_ellipsis_placeholder(value: str | None) -> bool:
+    """Reine Auslassungspunkte (Prompt-Schema) sind kein Bestand."""
+    text = (value or "").strip()
+    if not text:
+        return False
+    normalized = (
+        text.replace("…", ".")
+        .replace("․", ".")
+        .replace("_", "")
+        .replace("-", "")
+        .replace(" ", "")
+    )
+    return bool(normalized) and set(normalized) <= {"."}
+
+
 def _senses_fuer_eintrag(conn, entry_id: int) -> list[dict]:
     """Alle Bedeutungen eines Lexems, verschachtelt mit Beschreibungen,
     Übersetzungszielen und Belegen (meanings-Modell)."""
@@ -3582,8 +3597,18 @@ def senses_review_queue(
             " JOIN word_forms w ON w.id = rw.form_id"
             " LEFT JOIN meaning_definitions d ON d.meaning_id = m.id"
             "  AND d.lang = w.language"
-            " WHERE w.language = ? AND m.status = 'provisional'"
-            "  AND m.source <> 'translation-carrier'"
+            " WHERE w.language = ? AND m.source <> 'translation-carrier'"
+            "  AND ("
+            "    m.status = 'provisional'"
+            "    OR ("
+            "      m.status = 'reviewed'"
+            "      AND ("
+            "        TRIM(m.label) IN ('...', '…')"
+            "        OR TRIM(IFNULL(m.word_class, '')) IN ('...', '…')"
+            "        OR TRIM(IFNULL(d.text, '')) IN ('...', '…')"
+            "      )"
+            "    )"
+            "  )"
             " ORDER BY CASE WHEN m.source = 'manual' THEN 0 ELSE 1 END,"
             " m.id LIMIT ?", (language.lower(), limit)).fetchall()
         return {"rows": [dict(r) for r in rows]}
@@ -3658,17 +3683,29 @@ def review_sense(sense_id: int, body: SenseReviewIn,
         if not row:
             raise HTTPException(404, f"Sinn {sense_id} nicht gefunden")
         if body.valid:
+            label = body.label.strip()
+            word_class = body.word_class.strip()
+            description = body.description.strip()
+            if (
+                not label
+                or not word_class
+                or _is_ellipsis_placeholder(label)
+                or _is_ellipsis_placeholder(word_class)
+                or _is_ellipsis_placeholder(description)
+            ):
+                raise HTTPException(
+                    422,
+                    "Review mit leerem oder Platzhalter-Text (z.B. '...') abgelehnt",
+                )
             conn.execute(
                 "UPDATE meanings SET label = ?, word_class = ?,"
                 " status = 'reviewed', source = ? WHERE id = ?",
-                (body.label.strip(), body.word_class.strip(), body.source,
-                 sense_id))
-            if body.description.strip():
+                (label, word_class, body.source, sense_id))
+            if description:
                 conn.execute(
                     "INSERT OR REPLACE INTO meaning_definitions"
                     " (meaning_id, lang, text, source) VALUES (?, ?, ?, ?)",
-                    (sense_id, row["language"], body.description.strip(),
-                     body.source))
+                    (sense_id, row["language"], description, body.source))
         else:
             conn.execute(
                 "UPDATE meanings SET status = 'rejected', source = ?"
