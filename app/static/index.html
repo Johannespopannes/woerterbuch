@@ -276,6 +276,7 @@
   <a href="/">Zur Suche</a> · <a href="/verzeichnis">Stichwortverzeichnis</a> · <a href="/bewerten">Bilder bewerten</a> · <a href="/impressum">Impressum</a> · <a href="/datenschutz">Datenschutz</a>
 </footer>
 
+<script src="/wb.js"></script>
 <script>
 const q = document.getElementById('q');
 const lang = document.getElementById('lang');
@@ -310,7 +311,8 @@ async function loadMeta() {
   for (const l of langs) {
     const o = document.createElement('option');
     o.value = l.language;
-    o.textContent = l.language.toUpperCase() + ' (' + l.count.toLocaleString('de-DE') + ')';
+    o.textContent = (WB.sprachName(l.language) || l.language.toUpperCase())
+      + ' (' + l.count.toLocaleString('de-DE') + ')';
     lang.appendChild(o);
   }
   updateCounter({
@@ -417,7 +419,8 @@ function showTip(anchor, entry) {
   const w = document.createElement('b');
   w.textContent = entry.word;
   tip.appendChild(w);
-  tip.appendChild(document.createTextNode(' — ' + (entry.definition || '')));
+  tip.appendChild(document.createTextNode(
+    ' — ' + WB.stripWortart(entry.definition || '')));
   tip.style.display = 'block';
   const r = anchor.getBoundingClientRect();
   const maxX = window.scrollX + document.documentElement.clientWidth - tip.offsetWidth - 8;
@@ -465,7 +468,7 @@ async function loadDiscover() {
     if (!d) { discover.style.display = 'none'; return; }
     document.getElementById('dimg').src = '/bilder/' + d.image;
     document.getElementById('dword').textContent = d.word;
-    document.getElementById('ddef').textContent = d.definition || '';
+    document.getElementById('ddef').textContent = WB.stripWortart(d.definition || '');
     document.getElementById('dlink').href =
       '/worteintrag?' + new URLSearchParams({ word: d.word, lang: d.language });
     // nicht mitten in einer Suche wieder einblenden
@@ -557,7 +560,7 @@ async function loadNeueste() {
         a.append(e.word);
         const tag = document.createElement('span');
         tag.className = 'nl';
-        tag.textContent = e.language;
+        tag.textContent = WB.sprachName(e.language) || e.language;
         a.appendChild(tag);
         li.appendChild(a);
       }
@@ -603,7 +606,7 @@ async function search() {
       tag.className = 'nl';
       tag.style.cssText = 'color:var(--muted);font-size:.72rem;' +
         'text-transform:uppercase;letter-spacing:.06em;';
-      tag.textContent = e.language;
+      tag.textContent = WB.sprachName(e.language) || e.language;
       left.appendChild(tag);
     }
     if (e.confidence != null) {
@@ -623,7 +626,7 @@ async function search() {
     }
     const d = document.createElement('span');
     d.className = 'def';
-    linkify(d, e.definition || '', e.language);
+    linkify(d, WB.stripWortart(e.definition || ''), e.language);
     li.append(left, d);
     // Kompositum? -> Bestandteile als Links unter dem Wort anzeigen
     if (e.word.length >= 8) {

@@ -71,6 +71,9 @@ Dauerbetrieb ohne blockierende Skript-Jobs:
 Inferenz-Ledger: Tabelle `infer_tasks`. Kinds u. a. `recheck_batch`,
 `sense_review`, `translate_batch`, `sense_map`, `etym_batch`,
 `link_conflict`. Env `WB_TRANSLATE_PAIRS` (Default `de:en`).
+Transiente Infer-Fehler (503/Timeout): Task → `retry` (max.
+`WB_INFER_RETRY`, Default 5), Autonomy reicht erneut ein — kein
+Loop-Abbruch. Mehrdeutige Übersetzungsziele → direkt `sense_map`.
 
 **Anforderung Prozess-Verantwortlicher (optional, nicht blockierend):**
 HTTP-Callback-URL nach Job-Ende an Wörterbuch (`POST /internal/…`) würde

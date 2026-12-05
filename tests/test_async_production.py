@@ -132,7 +132,8 @@ def test_apply_sense_review_result_patched():
     assert patches[0][1]["label"] == "neu"
 
 
-def test_apply_translate_queues_sense_map_on_409():
+def test_apply_translate_queues_sense_map_on_ambiguity():
+    """Mehrere Zielsinne → Sense-Map ohne Umweg über 409."""
     gets = {
         "/lookup?word=bank&language=en": {"id": 55, "word": "bank"},
         "/entries/55/senses": {
@@ -150,11 +151,7 @@ def test_apply_translate_queues_sense_map_on_409():
             return gets["/entries/55/senses"]
         return {}
 
-    def fake_post(path, body):
-        if path.endswith("/translations") and "target_sense_id" not in body:
-            raise urllib.error.HTTPError(path, 409, "conflict", hdrs=None, fp=None)
-        return {"ok": True}
-
+    posts = []
     submitted = []
 
     def fake_submit(body, *, job_type, timeout_s=180):
@@ -164,11 +161,12 @@ def test_apply_translate_queues_sense_map_on_409():
     chunk = [{"sense_id": 3, "word": "Bank", "label": "Geld", "text": "Institut"}]
     raw = json.dumps({"1": [{"wort": "bank", "ungefaehr": False}]})
     with patch.object(ap, "api_get", side_effect=fake_get):
-        with patch.object(ap, "api_post", side_effect=fake_post):
+        with patch.object(ap, "api_post", side_effect=lambda p, b: posts.append((p, b)) or {}):
             with patch.object(ap, "submit_infer_job", side_effect=fake_submit):
                 stats = ap.apply_translate_result("de", "en", chunk, raw)
     assert stats["mehrdeutig_queued"] == 1
     assert "woerterbuch.infer.sense_map" in submitted
+    assert not any(p.endswith("/translations") for p, _ in posts)
     maps = [t for t in ap.list_tasks(status="submitted") if t["kind"] == "sense_map"]
     assert maps
 
@@ -177,6 +175,8 @@ def test_apply_translate_legt_fehlendes_zielwort_an():
     posts = []
 
     def fake_get(path):
+        if path.startswith("/entries/") and path.endswith("/senses"):
+            return {"senses": []}
         raise urllib.error.HTTPError(path, 404, "missing", hdrs=None, fp=None)
 
     def fake_post(path, body):
@@ -194,6 +194,50 @@ def test_apply_translate_legt_fehlendes_zielwort_an():
     assert stats["angelegt"] == 1
     assert any(p == "/entries" for p, _ in posts)
     assert any(p.endswith("/translations") for p, _ in posts)
+
+
+def test_collect_marks_503_as_retry_not_failed():
+    tid = ap.create_task(
+        "translate_batch", "de",
+        {"prompt": "x", "from": "de", "to": "en", "rows": [], "attempts": 0},
+    )
+    ap.update_task(tid, status="submitted", prozess_job_id="j_503")
+    finished = {
+        "job": {"id": "j_503", "status": "failed", "detail": {
+            "summary": {"error_reason": "<HTTPError 503: 'Service Temporarily Unavailable'>"},
+        }},
+        "result": {"error_reason": "<HTTPError 503: 'Service Temporarily Unavailable'>"},
+    }
+    client = MagicMock()
+    client.get_job.return_value = finished
+    with patch.object(ap.pc, "ProzessClient", return_value=client):
+        out = ap.collect_infer_tasks()
+    assert any(r["task_id"] == tid for r in out["marked_retry"])
+    assert tid not in out["failed"]
+    retries = ap.list_tasks(status="retry")
+    assert any(int(t["id"]) == tid for t in retries)
+
+
+def test_retry_transient_resubmits_job():
+    tid = ap.create_task(
+        "recheck_batch", "de",
+        {"prompt": "Prüfe 1.", "rows": [], "attempts": 1},
+    )
+    ap.update_task(tid, status="retry", prozess_job_id="")
+    # Andere retry-Tasks aus Paralleltests nicht mitzählen — nur unsere ID.
+    n = 0
+
+    def fake_submit(body, *, job_type, timeout_s=180):
+        nonlocal n
+        n += 1
+        return {"id": f"j_retry{n}"}
+
+    with patch.object(ap, "submit_infer_job", side_effect=fake_submit):
+        out = ap.retry_transient_tasks(limit=50)
+    assert any(j["task_id"] == tid for j in out["jobs"])
+    tasks = ap.list_tasks(status="submitted")
+    assert any(int(t["id"]) == tid and str(t["prozess_job_id"]).startswith("j_retry")
+               for t in tasks)
 
 
 def test_apply_etym_result_schreibt_links():
@@ -238,12 +282,13 @@ def test_autonomy_tick_reihenfolge_collect_local_dispatch():
     order = []
 
     with patch.object(ap, "collect_infer_tasks", side_effect=lambda: order.append("collect") or {"done": []}):
-        with patch.object(ap, "run_local_example_reuse", side_effect=lambda *a, **k: order.append("example") or {}):
-            with patch.object(ap, "run_local_evidence", side_effect=lambda *a, **k: order.append("evidence") or {}):
-                with patch.object(ap, "dispatch_all", side_effect=lambda *a, **k: order.append("dispatch") or {"dispatched_total": 0}):
-                    with patch.object(ap, "count_inflight", return_value=0):
-                        ap.autonomy_tick("de")
-    assert order == ["collect", "example", "evidence", "dispatch"]
+        with patch.object(ap, "retry_transient_tasks", side_effect=lambda: order.append("retry") or {"retried": 0}):
+            with patch.object(ap, "run_local_example_reuse", side_effect=lambda *a, **k: order.append("example") or {}):
+                with patch.object(ap, "run_local_evidence", side_effect=lambda *a, **k: order.append("evidence") or {}):
+                    with patch.object(ap, "dispatch_all", side_effect=lambda *a, **k: order.append("dispatch") or {"dispatched_total": 0}):
+                        with patch.object(ap, "count_inflight", return_value=0):
+                            ap.autonomy_tick("de")
+    assert order == ["collect", "retry", "example", "evidence", "dispatch"]
 
 
 def test_dispatch_all_calls_multiple_kinds():
@@ -255,12 +300,13 @@ def test_dispatch_all_calls_multiple_kinds():
             return result
         return fn
 
-    with patch.object(ap, "count_inflight", side_effect=[0, 0, 1, 2, 3, 4, 4, 4]):
+    with patch.object(ap, "count_inflight", side_effect=[0, 0, 1, 2, 3, 4, 4, 4, 4]):
         with patch.object(ap, "dispatch_sense_review", side_effect=wrap("review", {"dispatched": 1})):
             with patch.object(ap, "dispatch_recheck", side_effect=wrap("recheck", {"dispatched": 1})):
                 with patch.object(ap, "dispatch_translate", side_effect=wrap("translate", {"dispatched": 1})):
-                    with patch.object(ap, "dispatch_etym", side_effect=wrap("etym", {"dispatched": 0})):
-                        with patch.object(ap, "dispatch_link_conflict", side_effect=wrap("link", {"dispatched": 0})):
-                            out = ap.dispatch_all("de", max_inflight=4, limit=4)
+                    with patch.object(ap, "dispatch_translation_conflicts", side_effect=wrap("conflict", {"dispatched": 0})):
+                        with patch.object(ap, "dispatch_etym", side_effect=wrap("etym", {"dispatched": 0})):
+                            with patch.object(ap, "dispatch_link_conflict", side_effect=wrap("link", {"dispatched": 0})):
+                                out = ap.dispatch_all("de", max_inflight=4, limit=4)
     assert "review" in calls
     assert out["dispatched_total"] >= 1

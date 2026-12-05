@@ -76,6 +76,25 @@ PROMPT_LINK_CONFLICT = (
 # Default-Übersetzungspaare für Autonomy (env: WB_TRANSLATE_PAIRS=de:en,de:fr)
 DEFAULT_TRANSLATE_PAIRS = (("de", "en"),)
 
+# Transiente Infer-/Netzfehler: nicht endgültig failed, erneut einreichen.
+MAX_TRANSIENT_ATTEMPTS = int(os.environ.get("WB_INFER_RETRY", "5"))
+_TRANSIENT_MARKERS = (
+    "503", "502", "504", "429",
+    "service temporarily unavailable",
+    "timed out", "timeout", "connection refused",
+    "connection reset", "temporarily unavailable",
+    "bad gateway", "gateway timeout",
+)
+
+JOB_TYPE_BY_KIND = {
+    "recheck_batch": "woerterbuch.infer.recheck",
+    "sense_review": "woerterbuch.infer.sense_review",
+    "translate_batch": "woerterbuch.infer.translate",
+    "sense_map": "woerterbuch.infer.sense_map",
+    "etym_batch": "woerterbuch.infer.etym",
+    "link_conflict": "woerterbuch.infer.link_conflict",
+}
+
 
 def _now() -> str:
     return db.now_str()
@@ -680,6 +699,29 @@ def enqueue_sense_map(
     )
 
 
+def _queue_or_apply_sense_map(
+    quell_sinn: dict,
+    ziel_entry_id: int,
+    *,
+    approx: bool,
+    frm: str,
+    to: str,
+    stats: dict,
+) -> None:
+    follow = enqueue_sense_map(
+        quell_sinn, ziel_entry_id, approx=approx, frm=frm, to=to,
+    )
+    if follow and follow.get("applied_direct"):
+        stats["verknuepft"] += 1
+    elif follow and follow.get("task_id"):
+        stats["mehrdeutig_queued"] += 1
+        stats["followups"].append(follow)
+    elif follow and follow.get("skipped"):
+        stats["doppelt"] += 1
+    else:
+        stats["doppelt"] += 1
+
+
 def apply_translate_result(
     frm: str,
     to: str,
@@ -706,11 +748,24 @@ def apply_translate_result(
                 continue
             if before is None:
                 stats["angelegt"] += 1
+            try:
+                sinne = api_get(f"/entries/{lu['id']}/senses").get("senses", [])
+            except Exception:
+                sinne = []
+            # Mehrdeutigkeit: regulär Sense-Map-Folgejob, nicht blind POST.
+            if len(sinne) > 1:
+                _queue_or_apply_sense_map(
+                    r, lu["id"], approx=ziel["ungefaehr"], frm=frm, to=to,
+                    stats=stats,
+                )
+                continue
             body = {
                 "entry_id": lu["id"],
                 "approx": ziel["ungefaehr"],
                 "source": "async-translate",
             }
+            if len(sinne) == 1:
+                body["target_sense_id"] = sinne[0]["id"]
             try:
                 api_post(f"/senses/{r['sense_id']}/translations", body)
                 stats["verknuepft"] += 1
@@ -718,19 +773,83 @@ def apply_translate_result(
                 if e.code != 409:
                     stats["doppelt"] += 1
                     continue
-                follow = enqueue_sense_map(
+                _queue_or_apply_sense_map(
                     r, lu["id"], approx=ziel["ungefaehr"], frm=frm, to=to,
+                    stats=stats,
                 )
-                if follow and follow.get("applied_direct"):
-                    stats["verknuepft"] += 1
-                elif follow and follow.get("task_id"):
-                    stats["mehrdeutig_queued"] += 1
-                    stats["followups"].append(follow)
-                else:
-                    stats["doppelt"] += 1
             except Exception:
                 stats["doppelt"] += 1
     return stats
+
+
+def dispatch_translation_conflicts(
+    frm: str,
+    to: str,
+    *,
+    limit: int = 8,
+    max_inflight: int = 2,
+) -> dict:
+    """Offene Übersetzungs-Konflikte → Sense-Map-Infer (ohne Skript-Monolith)."""
+    inflight_n = count_inflight("sense_map")
+    slots = max(0, max_inflight - inflight_n)
+    if slots <= 0:
+        return {"dispatched": 0, "reason": "inflight_cap", "inflight": inflight_n,
+                "pair": f"{frm}->{to}"}
+    try:
+        rows = api_get(
+            "/senses/translation-conflict-queue?" + urllib.parse.urlencode({
+                "from": frm, "to": to, "limit": limit,
+            })
+        ).get("rows", [])
+    except Exception as e:
+        return {"dispatched": 0, "reason": str(e)[:200], "pair": f"{frm}->{to}"}
+    if not rows:
+        return {"dispatched": 0, "reason": "queue_empty", "pair": f"{frm}->{to}"}
+
+    busy = busy_ids_for_kind("sense_map", "sense_id")
+    dispatched = []
+    for row in rows:
+        if len(dispatched) >= slots:
+            break
+        sid = int(row.get("sense_id") or 0)
+        if not sid or sid in busy:
+            continue
+        target_entry_id = row.get("target_entry_id")
+        if target_entry_id is None:
+            continue
+        candidates = row.get("candidate_target_senses") or []
+        if len(candidates) <= 1 and row.get("target_status") != "provisional":
+            # Trotzdem mappen, wenn Zieleintrag mehrere Sinne hat.
+            try:
+                sinne = api_get(
+                    f"/entries/{int(target_entry_id)}/senses"
+                ).get("senses", [])
+            except Exception:
+                sinne = []
+            if len(sinne) <= 1:
+                continue
+        follow = enqueue_sense_map(
+            {
+                "sense_id": sid,
+                "word": row.get("word"),
+                "label": row.get("label"),
+                "text": row.get("text"),
+            },
+            int(target_entry_id),
+            approx=False,
+            frm=frm,
+            to=to,
+        )
+        if follow and follow.get("task_id"):
+            dispatched.append(follow)
+            busy.add(sid)
+        elif follow and follow.get("applied_direct"):
+            dispatched.append({**follow, "direct": True})
+    return {
+        "dispatched": len(dispatched),
+        "jobs": dispatched,
+        "pair": f"{frm}->{to}",
+    }
 
 
 def apply_sense_map_result(payload: dict, raw: str) -> dict:
@@ -848,6 +967,7 @@ def dispatch_etym(
             payload={
                 "rows": usable,
                 "id_map": id_map,
+                "prompt": prompt,
                 "ausschnitte": {str(k): v[:2000] for k, v in ausschnitte.items()},
                 "quellen": {str(k): v for k, v in quellen.items()},
                 "model": INFER_MODEL,
@@ -1020,14 +1140,133 @@ def _content_from_infer_result(finished: dict) -> str:
     return str(payload.get("stdout_tail") or "")
 
 
+def _is_transient_error(text: str) -> bool:
+    t = (text or "").lower()
+    return any(m in t for m in _TRANSIENT_MARKERS)
+
+
+def _job_error_text(finished: dict, status: str) -> str:
+    result = finished.get("result") or {}
+    detail = ((finished.get("job") or finished).get("detail") or {})
+    summary = detail.get("summary") or {}
+    return str(
+        result.get("error_reason")
+        or summary.get("error_reason")
+        or detail.get("outcome")
+        or status
+    )[:500]
+
+
+def _prompt_from_payload(kind: str, pl: dict, language: str = "de") -> str:
+    prompt = str(pl.get("prompt") or "")
+    if prompt:
+        return prompt
+    if kind == "etym_batch":
+        ausschnitte = {
+            int(k): v for k, v in (pl.get("ausschnitte") or {}).items()
+        }
+        prompt, _ = build_etym_prompt(list(pl.get("rows") or []), ausschnitte)
+        return prompt
+    if kind == "sense_map":
+        return (
+            PROMPT_SENSE_MAP
+            + "Quellbedeutung: "
+            + json.dumps({
+                "wort": pl.get("word") or "",
+                "label": pl.get("label") or "",
+                "beschreibung": pl.get("text") or "",
+            }, ensure_ascii=False)
+            + "\nZielbedeutungen: "
+            + json.dumps([
+                {"id": i} for i in (pl.get("candidate_ids") or [])
+            ], ensure_ascii=False)
+        )
+    if kind == "link_conflict":
+        rows = list(pl.get("rows") or [])
+        row = rows[0] if rows else pl
+        claims = row.get("claims") or []
+        liste = "\n".join(
+            f"- id={c.get('id')}: {c.get('claim') or '(leer)'}"
+            for c in claims
+        )
+        return (
+            PROMPT_LINK_CONFLICT.format(kind=row.get("kind") or "")
+            + f"Wort: {row.get('word')}\n"
+            f"Glosse: {row.get('label') or ''}\n"
+            f"Beschreibung: {str(row.get('text') or '')[:400]}\n"
+            f"Claims:\n{liste}"
+        )
+    return ""
+
+
+def retry_transient_tasks(limit: int = 10) -> dict:
+    """Tasks mit status=retry erneut bei prozess einreichen (503/Timeout)."""
+    retried = []
+    failed = []
+    for task in list_tasks(status="retry", limit=limit):
+        td = _row_dict(task)
+        try:
+            pl = json.loads(td.get("payload") or "{}")
+        except json.JSONDecodeError:
+            pl = {}
+        kind = td.get("kind") or ""
+        job_type = JOB_TYPE_BY_KIND.get(kind)
+        prompt = _prompt_from_payload(kind, pl, td.get("language") or "de")
+        if not job_type or not prompt:
+            update_task(td["id"], status="failed", error="retry_missing_prompt")
+            failed.append(td["id"])
+            continue
+        max_tokens = 4096
+        if kind in ("sense_map", "link_conflict"):
+            max_tokens = 400
+        elif kind in ("sense_review", "translate_batch", "etym_batch"):
+            max_tokens = 2500
+        try:
+            job = submit_infer_job(
+                build_chat_body(
+                    prompt,
+                    temperature=0 if kind != "recheck_batch" else 0.2,
+                    max_tokens=max_tokens,
+                ),
+                job_type=job_type,
+                timeout_s=240 if kind == "etym_batch" else 180,
+            )
+            jid = job.get("id") or (job.get("job") or {}).get("id")
+            if not jid:
+                update_task(td["id"], status="failed", error="retry_no_job_id")
+                failed.append(td["id"])
+                continue
+            update_task(
+                td["id"],
+                status="submitted",
+                prozess_job_id=str(jid),
+                error="",
+                payload=json.dumps(pl, ensure_ascii=False),
+            )
+            retried.append({"task_id": td["id"], "job_id": jid, "kind": kind})
+        except Exception as e:
+            err = str(e)[:500]
+            if _is_transient_error(err):
+                update_task(td["id"], error=err)
+            else:
+                update_task(td["id"], status="failed", error=err)
+                failed.append(td["id"])
+    return {"retried": len(retried), "jobs": retried, "failed": failed}
+
+
 def collect_infer_tasks(limit: int = 30) -> dict:
-    """Holt submitted Tasks ab, schreibt Ergebnisse, leitet Folgejobs ab."""
+    """Holt submitted Tasks ab, schreibt Ergebnisse, leitet Folgejobs ab.
+
+    Transiente Fehler (503/Timeout): status=retry statt failed — Autonomy
+    reicht denselben Auftrag später erneut ein.
+    """
     client = pc.ProzessClient()
     terminal_ok = {"completed", "completed_with_errors"}
     terminal_bad = {"failed", "cancelled", "lost"}
     done = []
     failed = []
     pending = []
+    retried = []
     for task in list_tasks(status="submitted", limit=limit):
         td = _row_dict(task)
         jid = td.get("prozess_job_id") or ""
@@ -1038,28 +1277,45 @@ def collect_infer_tasks(limit: int = 30) -> dict:
         try:
             finished = client.get_job(jid)
         except Exception as e:
-            pending.append({"task_id": td["id"], "error": str(e)})
+            # Polling selbst transient → Task bleibt submitted.
+            pending.append({"task_id": td["id"], "error": str(e)[:200]})
             continue
         job = finished.get("job") or finished
         status = job.get("status")
         if status not in terminal_ok | terminal_bad:
             pending.append({"task_id": td["id"], "job_status": status})
             continue
-        if status in terminal_bad:
-            update_task(
-                td["id"],
-                status="failed",
-                error=str((finished.get("result") or {}).get("error_reason")
-                          or status)[:500],
-                result=json.dumps(finished, ensure_ascii=False)[:8000],
-            )
-            failed.append(td["id"])
-            continue
-        raw = _content_from_infer_result(finished)
         try:
             pl = json.loads(td.get("payload") or "{}")
         except json.JSONDecodeError:
             pl = {}
+        if status in terminal_bad:
+            err = _job_error_text(finished, status)
+            attempts = int(pl.get("attempts") or 0)
+            if _is_transient_error(err) and attempts < MAX_TRANSIENT_ATTEMPTS:
+                pl["attempts"] = attempts + 1
+                update_task(
+                    td["id"],
+                    status="retry",
+                    prozess_job_id="",
+                    error=err,
+                    payload=json.dumps(pl, ensure_ascii=False),
+                    result=json.dumps(finished, ensure_ascii=False)[:4000],
+                )
+                retried.append({
+                    "task_id": td["id"], "attempts": pl["attempts"],
+                    "error": err[:120],
+                })
+            else:
+                update_task(
+                    td["id"],
+                    status="failed",
+                    error=err,
+                    result=json.dumps(finished, ensure_ascii=False)[:8000],
+                )
+                failed.append(td["id"])
+            continue
+        raw = _content_from_infer_result(finished)
         kind = td.get("kind")
         apply_stats: dict[str, Any] = {}
         if kind == "recheck_batch":
@@ -1105,7 +1361,10 @@ def collect_infer_tasks(limit: int = 30) -> dict:
             "task_id": td["id"], "job_id": jid,
             "kind": kind, "apply": apply_stats,
         })
-    return {"done": done, "failed": failed, "still_waiting": pending}
+    return {
+        "done": done, "failed": failed,
+        "still_waiting": pending, "marked_retry": retried,
+    }
 
 
 # ---------- Local passes ----------
@@ -1186,6 +1445,13 @@ def dispatch_all(
             ),
             1,
         ))
+        plan.append((
+            f"translate_conflict:{frm}->{to}",
+            lambda f=frm, t=to: dispatch_translation_conflicts(
+                f, t, limit=limit, max_inflight=min(2, free),
+            ),
+            1,
+        ))
     plan.append((
         "etym_batch",
         lambda: dispatch_etym(
@@ -1225,8 +1491,9 @@ def autonomy_tick(
     local_example_limit: int = 15,
     local_evidence_limit: int = 15,
 ) -> dict:
-    """collect → lokale Passes → multi-kind dispatch (nicht blockierend)."""
+    """collect → Retry (503) → lokale Passes → multi-kind dispatch."""
     collected = collect_infer_tasks()
+    retried = retry_transient_tasks()
     local = {
         "example_reuse": run_local_example_reuse(
             language, limit=local_example_limit,
@@ -1244,6 +1511,7 @@ def autonomy_tick(
     return {
         "language": language,
         "collected": collected,
+        "retried": retried,
         "local": local,
         "dispatched": dispatched,
         "inflight": count_inflight(),
@@ -1262,15 +1530,19 @@ def autonomy_loop(
         n += 1
         try:
             report = autonomy_tick(language, **tick_kw)
+            # Bei vielen transienten Retries etwas länger pausieren.
+            marked = len((report.get("collected") or {}).get("marked_retry") or [])
+            pause = sleep_s * (1.5 if marked >= 2 else 1.0)
             print(json.dumps({"round": n, **report}, ensure_ascii=False), flush=True)
         except Exception as e:
             # Transiente API-/Netzfehler (z. B. Dienstneustart) nicht den Loop beenden.
+            pause = sleep_s
             print(json.dumps({
-                "round": n, "error": str(e)[:500], "retry_in_s": sleep_s,
+                "round": n, "error": str(e)[:500], "retry_in_s": pause,
             }, ensure_ascii=False), flush=True)
         if rounds and n >= rounds:
             break
-        time.sleep(sleep_s)
+        time.sleep(pause)
 
 
 def main(argv: list[str] | None = None) -> int:
