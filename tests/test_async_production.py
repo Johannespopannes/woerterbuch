@@ -223,7 +223,8 @@ def test_apply_translate_legt_fehlendes_zielwort_an():
             return {"id": 77, "word": body["word"]}
         return {"ok": True}
 
-    chunk = [{"sense_id": 4, "word": "Haus", "label": "Gebäude", "text": "Wohnbau"}]
+    chunk = [{"sense_id": 4, "entry_id": 4, "word": "Haus",
+              "label": "Gebäude", "text": "Wohnbau"}]
     raw = json.dumps({"1": [{"wort": "house", "ungefaehr": False}]})
     with patch.object(ap, "api_get", side_effect=fake_get):
         with patch.object(ap, "api_post", side_effect=fake_post):
@@ -232,6 +233,91 @@ def test_apply_translate_legt_fehlendes_zielwort_an():
     assert stats["angelegt"] == 1
     assert any(p == "/entries" for p, _ in posts)
     assert any(p.endswith("/translations") for p, _ in posts)
+
+
+def test_apply_translate_rejects_probe_and_placeholder_targets():
+    posts = []
+    deletes = []
+
+    def fake_get(path):
+        raise AssertionError(f"lookup sollte nicht laufen: {path}")
+
+    def fake_post(path, body):
+        posts.append((path, body))
+        return {"ok": True}
+
+    chunk = [{"sense_id": 22, "entry_id": 1, "word": "Apfel",
+              "label": "Frucht", "text": "Obst"}]
+    raw = json.dumps({
+        "1": [
+            {"wort": "wbasyncprobe22", "ungefaehr": False},
+            {"wort": "...", "ungefaehr": False},
+            {"wort": "apple", "ungefaehr": False},
+        ],
+    })
+
+    def fake_get_mixed(path):
+        if "lookup" in path and "apple" in path:
+            return {"id": 9, "word": "apple"}
+        if path.endswith("/senses"):
+            return {"senses": [{"id": 90}]}
+        raise urllib.error.HTTPError(path, 404, "missing", hdrs=None, fp=None)
+
+    with patch.object(ap, "api_get", side_effect=fake_get_mixed):
+        with patch.object(ap, "api_post", side_effect=fake_post):
+            stats = ap.apply_translate_result("de", "en", chunk, raw)
+    assert stats["ungueltig"] >= 2
+    assert stats["verknuepft"] == 1
+    assert stats["angelegt"] == 0
+    assert any(p.endswith("/translations") for p, _ in posts)
+    assert not any(p == "/entries" for p, _ in posts)
+    assert any("/recheck" in p for p, _ in posts)
+    assert ap.is_invalid_translate_target("wbasyncprobe22")
+    assert ap.is_invalid_translate_target("...")
+    assert not ap.is_invalid_translate_target("apple")
+    assert not ap.is_invalid_translate_target("Chorprobe")
+
+
+def test_scrub_corrupt_async_translations_unlinks_probe():
+    deletes = []
+    posts = []
+
+    def fake_delete(path):
+        deletes.append(path)
+        return None
+
+    def fake_post(path, body):
+        posts.append((path, body))
+        return {"ok": True}
+
+    fake_rows = [{
+        "from_sense_id": 22,
+        "to_sense_id": 3402,
+        "from_entry_id": 1,
+        "to_entry_id": 100189,
+        "target_word": "wbasyncprobe22",
+        "source": "async-translate",
+    }]
+
+    class FakeConn:
+        def execute(self, sql, params=None):
+            class R:
+                def fetchall(self_inner):
+                    return fake_rows
+            return R()
+
+        def close(self):
+            return None
+
+    with patch.object(ap, "_conn", return_value=FakeConn()):
+        with patch.object(ap, "api_delete", side_effect=fake_delete):
+            with patch.object(ap, "api_post", side_effect=fake_post):
+                stats = ap.scrub_corrupt_async_translations(limit=10)
+    assert stats["entfernt"] == 1
+    assert stats["markiert"] == 2
+    assert deletes == ["/senses/22/translations/100189"]
+    assert any("/entries/1/recheck" in p for p, _ in posts)
+    assert any("/entries/100189/recheck" in p for p, _ in posts)
 
 
 def test_collect_marks_503_as_retry_not_failed():
@@ -357,10 +443,11 @@ def test_autonomy_tick_reihenfolge_collect_local_dispatch():
         with patch.object(ap, "retry_transient_tasks", side_effect=lambda: order.append("retry") or {"retried": 0}):
             with patch.object(ap, "run_local_example_reuse", side_effect=lambda *a, **k: order.append("example") or {}):
                 with patch.object(ap, "run_local_evidence", side_effect=lambda *a, **k: order.append("evidence") or {}):
-                    with patch.object(ap, "dispatch_all", side_effect=lambda *a, **k: order.append("dispatch") or {"dispatched_total": 0}):
-                        with patch.object(ap, "count_inflight", return_value=0):
-                            ap.autonomy_tick("de")
-    assert order == ["collect", "retry", "example", "evidence", "dispatch"]
+                    with patch.object(ap, "scrub_corrupt_async_translations", side_effect=lambda *a, **k: order.append("scrub") or {}):
+                        with patch.object(ap, "dispatch_all", side_effect=lambda *a, **k: order.append("dispatch") or {"dispatched_total": 0}):
+                            with patch.object(ap, "count_inflight", return_value=0):
+                                ap.autonomy_tick("de")
+    assert order == ["collect", "retry", "example", "evidence", "scrub", "dispatch"]
 
 
 def test_dispatch_all_calls_multiple_kinds():

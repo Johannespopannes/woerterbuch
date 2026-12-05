@@ -1080,10 +1080,16 @@ def _create_entry(conn, word: str, language: str, definition: str | None,
 
 @app.post("/entries", response_model=EntryOut, status_code=201)
 def create_entry(entry: EntryIn, _=Depends(require_api_key)):
+    word = entry.word.strip()
+    if _is_invalid_translate_target(word):
+        raise HTTPException(
+            422,
+            "Eintrag abgelehnt: Platzhalter-/Probe-/Test-Wort ist kein Bestand",
+        )
     conn = get_conn()
     try:
         try:
-            _create_entry(conn, entry.word.strip(), entry.language.lower(),
+            _create_entry(conn, word, entry.language.lower(),
                           entry.definition, entry.source, entry.script)
             conn.commit()
         except HTTPException:
@@ -1092,7 +1098,7 @@ def create_entry(entry: EntryIn, _=Depends(require_api_key)):
             conn.rollback()
             raise HTTPException(
                 409, f"'{entry.word}' existiert bereits ({entry.language})")
-        row = _find_word(conn, entry.word.strip(), entry.language)
+        row = _find_word(conn, word, entry.language)
         return _entry_from_row(conn, row)
     finally:
         conn.close()
@@ -1120,6 +1126,9 @@ def create_batch(batch: BatchIn, _=Depends(require_api_key)):
             existing = {r["word"] for r in rows}
             for e in items:
                 word = e.word.strip()
+                if _is_invalid_translate_target(word):
+                    errors += 1
+                    continue
                 if word in existing:
                     duplicates += 1
                     continue
@@ -3140,6 +3149,25 @@ def _is_ellipsis_placeholder(value: str | None) -> bool:
     return bool(normalized) and set(normalized) <= {"."}
 
 
+_INVALID_TRANSLATE_TARGET_RE = re.compile(
+    r"(?i)(?:wbasync|async[_-]?probe|^(?:wb)?async\d*$|"
+    r"^test(?:word|entry|lemma|sense)?\d*$|"
+    r"^placeholder\d*$|^proben?\d+$)"
+)
+
+
+def _is_invalid_translate_target(word: str | None) -> bool:
+    """Test-/Schema-Artefakte dürfen nicht als Übersetzungsziel dienen."""
+    text = (word or "").strip()
+    if not text or _is_ellipsis_placeholder(text):
+        return True
+    if _INVALID_TRANSLATE_TARGET_RE.search(text):
+        return True
+    if not re.search(r"[^\W\d_]", text, re.UNICODE):
+        return True
+    return False
+
+
 def _senses_fuer_eintrag(conn, entry_id: int) -> list[dict]:
     """Alle Bedeutungen eines Lexems, verschachtelt mit Beschreibungen,
     Übersetzungszielen und Belegen (meanings-Modell)."""
@@ -4619,6 +4647,20 @@ def add_sense_translation(sense_id: int, body: SenseTransIn,
                          (body.entry_id,)).fetchone()
         if not t:
             raise HTTPException(404, f"Eintrag {body.entry_id} nicht gefunden")
+        head = _head_form_for_lexeme(conn, body.entry_id)
+        lex = conn.execute(
+            "SELECT lemma FROM lexemes WHERE id = ?", (body.entry_id,)
+        ).fetchone()
+        target_word = (
+            (head["word"] if head else None)
+            or (lex["lemma"] if lex else "")
+            or ""
+        )
+        if _is_invalid_translate_target(target_word):
+            raise HTTPException(
+                422,
+                "Übersetzung abgelehnt: Zielwort ist Platzhalter-/Probe-/Test-Artefakt",
+            )
         if body.target_sense_id is not None:
             tz = conn.execute(
                 "SELECT id FROM meanings WHERE id = ? AND lexeme_id = ?",

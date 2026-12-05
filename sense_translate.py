@@ -37,10 +37,43 @@ PROMPT = (
     "Mehrere gültige Übersetzungen sind erlaubt (keine Obergrenze)."
     " Ungefähre "
     "Entsprechungen bekommen ungefaehr=true — nichts erfinden: wenn "
-    "keine Entsprechung existiert, leere Liste. Antworte NUR mit einem "
-    'JSON-Objekt {"1":[{"wort":"...","ungefaehr":false}],"2":[],...}.'
+    "keine Entsprechung existiert, leere Liste. "
+    "Keine Platzhalter, keine Test-/Probe-Artefakte. "
+    "Antworte NUR mit einem "
+    'JSON-Objekt {"1":[{"wort":"Zielwort","ungefaehr":false}],"2":[]}.'
     "\n\n"
 )
+
+_INVALID_TRANSLATE_TARGET_RE = re.compile(
+    r"(?i)(?:wbasync|async[_-]?probe|^(?:wb)?async\d*$|"
+    r"^test(?:word|entry|lemma|sense)?\d*$|"
+    r"^placeholder\d*$|^proben?\d+$)"
+)
+
+
+def _is_ellipsis_placeholder(value: str | None) -> bool:
+    text = (value or "").strip()
+    if not text:
+        return False
+    normalized = (
+        text.replace("…", ".")
+        .replace("․", ".")
+        .replace("_", "")
+        .replace("-", "")
+        .replace(" ", "")
+    )
+    return bool(normalized) and set(normalized) <= {"."}
+
+
+def is_invalid_translate_target(word: str | None) -> bool:
+    text = (word or "").strip()
+    if not text or _is_ellipsis_placeholder(text):
+        return True
+    if _INVALID_TRANSLATE_TARGET_RE.search(text):
+        return True
+    if not re.search(r"[^\W\d_]", text, re.UNICODE):
+        return True
+    return False
 
 
 def uebersetzungen_holen(model: str, ziel: str,
@@ -72,10 +105,16 @@ def uebersetzungen_holen(model: str, ziel: str,
         liste = []
         for e in eintraege:
             if isinstance(e, dict) and e.get("wort"):
-                liste.append({"wort": str(e["wort"]).strip().lower(),
+                wort = str(e["wort"]).strip().lower()
+                if is_invalid_translate_target(wort):
+                    continue
+                liste.append({"wort": wort,
                               "ungefaehr": bool(e.get("ungefaehr"))})
             elif isinstance(e, str) and e.strip() and e.strip() != "?":
-                liste.append({"wort": e.strip().lower(),
+                wort = e.strip().lower()
+                if is_invalid_translate_target(wort):
+                    continue
+                liste.append({"wort": wort,
                               "ungefaehr": False})
         if liste:
             erg[str(k)] = liste
@@ -164,6 +203,8 @@ def main() -> None:
         uebers = uebersetzungen_holen(a.model, to, zeilen)
         for n, r in enumerate(chunk, 1):
             for ziel in uebers.get(str(n), []):
+                if is_invalid_translate_target(ziel["wort"]):
+                    continue
                 try:
                     lu = api_get("/lookup?" + urllib.parse.urlencode(
                         {"word": ziel["wort"], "language": to}))
@@ -172,6 +213,8 @@ def main() -> None:
                     continue
                 if not lu:
                     stat["fehlend"] += 1
+                    continue
+                if is_invalid_translate_target(str(lu.get("word") or "")):
                     continue
                 body = {"entry_id": lu["id"],
                         "approx": ziel["ungefaehr"],

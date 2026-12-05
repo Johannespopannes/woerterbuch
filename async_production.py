@@ -26,6 +26,7 @@ from app import prozess_client as pc
 from evidence_pass import process_rows as evidence_process_rows
 from harvester import (
     PROMPT_RECHECK,
+    api_delete,
     api_get,
     api_patch,
     api_post,
@@ -55,9 +56,18 @@ PROMPT_TRANSLATE = (
     "Mehrere gültige Übersetzungen sind erlaubt (keine Obergrenze)."
     " Ungefähre "
     "Entsprechungen bekommen ungefaehr=true — nichts erfinden: wenn "
-    "keine Entsprechung existiert, leere Liste. Antworte NUR mit einem "
-    'JSON-Objekt {{"1":[{{"wort":"...","ungefaehr":false}}],"2":[],...}}.'
+    "keine Entsprechung existiert, leere Liste. "
+    "Keine Platzhalter, keine Test-/Probe-Artefakte. "
+    "Antworte NUR mit einem "
+    'JSON-Objekt {{"1":[{{"wort":"Zielwort","ungefaehr":false}}],"2":[]}}.'
     "\n\n"
+)
+
+# Test-/Schema-Artefakte, die nie als Übersetzungsziel angelegt/verknüpft werden.
+_INVALID_TRANSLATE_TARGET_RE = re.compile(
+    r"(?i)(?:wbasync|async[_-]?probe|^(?:wb)?async\d*$|"
+    r"^test(?:word|entry|lemma|sense)?\d*$|"
+    r"^placeholder\d*$|^proben?\d+$)"
 )
 
 PROMPT_SENSE_MAP = (
@@ -494,6 +504,18 @@ def _is_placeholder_text(value: str | None) -> bool:
     return not (value or "").strip() or _is_ellipsis_placeholder(value)
 
 
+def is_invalid_translate_target(word: str | None) -> bool:
+    """True für leere, Schema- oder Async-Probe-/Test-Zielwörter."""
+    text = (word or "").strip()
+    if not text or _is_ellipsis_placeholder(text):
+        return True
+    if _INVALID_TRANSLATE_TARGET_RE.search(text):
+        return True
+    if not re.search(r"[^\W\d_]", text, re.UNICODE):
+        return True
+    return False
+
+
 def apply_sense_review_result(chunk: list[dict], raw: str,
                               source_prefix: str = "async-sense-review") -> dict:
     obj = _parse_json_obj(raw)
@@ -564,12 +586,18 @@ def _parse_translate_obj(raw: str) -> dict[str, list[dict]]:
         liste = []
         for e in eintraege:
             if isinstance(e, dict) and e.get("wort"):
+                wort = str(e["wort"]).strip()
+                if is_invalid_translate_target(wort):
+                    continue
                 liste.append({
-                    "wort": str(e["wort"]).strip(),
+                    "wort": wort,
                     "ungefaehr": bool(e.get("ungefaehr")),
                 })
             elif isinstance(e, str) and e.strip() and e.strip() != "?":
-                liste.append({"wort": e.strip(), "ungefaehr": False})
+                wort = e.strip()
+                if is_invalid_translate_target(wort):
+                    continue
+                liste.append({"wort": wort, "ungefaehr": False})
         if liste:
             erg[str(k)] = liste
     return erg
@@ -578,7 +606,7 @@ def _parse_translate_obj(raw: str) -> dict[str, list[dict]]:
 def lookup_or_create_entry(word: str, language: str) -> dict | None:
     """Zielwort finden; fehlt es, provisionalen Eintrag anlegen und verknüpfen."""
     w = (word or "").strip()
-    if not w:
+    if not w or is_invalid_translate_target(w):
         return None
     candidates = [w]
     low = w.lower()
@@ -764,19 +792,58 @@ def _queue_or_apply_sense_map(
         stats["doppelt"] += 1
 
 
+def _mark_entry_for_recheck(entry_id: int | None, reason: str) -> bool:
+    if not entry_id:
+        return False
+    try:
+        api_post(f"/entries/{int(entry_id)}/recheck", {
+            "reason": reason[:120],
+            "source": "async-translate-gate",
+        })
+        return True
+    except Exception as e:
+        print(f"  recheck-mark {entry_id}: {e}", file=sys.stderr)
+        return False
+
+
 def apply_translate_result(
     frm: str,
     to: str,
     chunk: list[dict],
     raw: str,
 ) -> dict:
+    # Rohantwort separat prüfen: ungültige Ziele zählen, auch wenn Parser sie droppt.
+    raw_obj = _parse_json_obj(raw)
     uebers = _parse_translate_obj(raw)
     stats = {
         "verknuepft": 0, "fehlend": 0, "angelegt": 0, "doppelt": 0,
-        "mehrdeutig_queued": 0, "fehler": 0, "followups": [],
+        "mehrdeutig_queued": 0, "ungueltig": 0, "fehler": 0, "followups": [],
+        "recheck_markiert": 0,
     }
+    marked: set[int] = set()
     for n, r in enumerate(chunk, 1):
+        raw_ziele = raw_obj.get(str(n), [])
+        if not isinstance(raw_ziele, list):
+            raw_ziele = [raw_ziele] if raw_ziele else []
+        for e in raw_ziele:
+            wort = ""
+            if isinstance(e, dict):
+                wort = str(e.get("wort") or "").strip()
+            elif isinstance(e, str):
+                wort = e.strip()
+            if wort and is_invalid_translate_target(wort):
+                stats["ungueltig"] += 1
+                eid = int(r.get("entry_id") or 0)
+                if eid and eid not in marked and _mark_entry_for_recheck(
+                    eid, "corrupt-async-translate-target"
+                ):
+                    marked.add(eid)
+                    stats["recheck_markiert"] += 1
+
         for ziel in uebers.get(str(n), []):
+            if is_invalid_translate_target(ziel["wort"]):
+                stats["ungueltig"] += 1
+                continue
             before = None
             try:
                 before = api_get("/lookup?" + urllib.parse.urlencode({
@@ -784,6 +851,18 @@ def apply_translate_result(
                 }))
             except Exception:
                 before = None
+            # Existierendes Probe-Artefakt nicht verknüpfen.
+            if before and is_invalid_translate_target(
+                str(before.get("word") or ziel["wort"])
+            ):
+                stats["ungueltig"] += 1
+                eid = int(r.get("entry_id") or 0)
+                if eid and eid not in marked and _mark_entry_for_recheck(
+                    eid, "corrupt-async-translate-target"
+                ):
+                    marked.add(eid)
+                    stats["recheck_markiert"] += 1
+                continue
             lu = before or lookup_or_create_entry(ziel["wort"], to)
             if not lu or not lu.get("id"):
                 stats["fehlend"] += 1
@@ -821,6 +900,70 @@ def apply_translate_result(
                 )
             except Exception:
                 stats["doppelt"] += 1
+    return stats
+
+
+def scrub_corrupt_async_translations(limit: int = 40) -> dict:
+    """Offensichtlich korrupte async-Translate-Links entfernen und neu prüfbar machen."""
+    conn = _conn()
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT t.from_meaning_id AS from_sense_id,"
+            " t.to_meaning_id AS to_sense_id,"
+            " mfrom.lexeme_id AS from_entry_id,"
+            " mto.lexeme_id AS to_entry_id,"
+            " COALESCE(wto.word, mto.label, '') AS target_word,"
+            " t.source AS source"
+            " FROM meaning_translations t"
+            " JOIN meanings mto ON mto.id = t.to_meaning_id"
+            " JOIN meanings mfrom ON mfrom.id = t.from_meaning_id"
+            " LEFT JOIN readings rt ON rt.id = ("
+            "   SELECT r0.id FROM readings r0"
+            "   WHERE r0.lexeme_id = mto.lexeme_id"
+            "   ORDER BY r0.id LIMIT 1)"
+            " LEFT JOIN word_forms wto ON wto.id = rt.form_id"
+            " WHERE t.source LIKE ?"
+            " ORDER BY t.id LIMIT ?",
+            ("async%", limit),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    stats = {
+        "gesehen": len(rows),
+        "entfernt": 0,
+        "markiert": 0,
+        "übersprungen": 0,
+        "fehler": 0,
+    }
+    marked: set[int] = set()
+    for row in rows:
+        rr = dict(row)
+        target = str(rr.get("target_word") or "")
+        if not is_invalid_translate_target(target):
+            stats["übersprungen"] += 1
+            continue
+        try:
+            api_delete(
+                f"/senses/{int(rr['from_sense_id'])}/translations/"
+                f"{int(rr['to_entry_id'])}"
+            )
+            stats["entfernt"] += 1
+        except Exception as e:
+            print(f"  scrub unlink {rr.get('from_sense_id')}: {e}",
+                  file=sys.stderr)
+            stats["fehler"] += 1
+            continue
+        for eid, reason in (
+            (rr.get("from_entry_id"), "unlink-corrupt-async-translate"),
+            (rr.get("to_entry_id"), "corrupt-async-translate-artifact"),
+        ):
+            eid_i = int(eid or 0)
+            if eid_i and eid_i not in marked and _mark_entry_for_recheck(
+                eid_i, reason
+            ):
+                marked.add(eid_i)
+                stats["markiert"] += 1
     return stats
 
 
@@ -1553,6 +1696,9 @@ def autonomy_tick(
         "evidence": run_local_evidence(
             language, limit=local_evidence_limit,
         ),
+        "scrub_corrupt_translations": scrub_corrupt_async_translations(
+            limit=40,
+        ),
     }
     dispatched = dispatch_all(
         language,
@@ -1655,6 +1801,12 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("status", help="infer_tasks Status zählen")
 
+    p_scrub = sub.add_parser(
+        "scrub-corrupt-translations",
+        help="Korrupte async-Translate-Probe-Links entfernen und neu prüfbar machen",
+    )
+    p_scrub.add_argument("--limit", type=int, default=40)
+
     args = ap.parse_args(argv)
 
     if args.cmd == "dispatch-recheck":
@@ -1726,6 +1878,12 @@ def main(argv: list[str] | None = None) -> int:
             ))
         finally:
             conn.close()
+        return 0
+    if args.cmd == "scrub-corrupt-translations":
+        print(json.dumps(
+            scrub_corrupt_async_translations(limit=args.limit),
+            ensure_ascii=False, indent=2,
+        ))
         return 0
     return 1
 
